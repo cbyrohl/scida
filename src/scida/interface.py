@@ -186,6 +186,7 @@ class BaseDataset(metaclass=MixinMeta):
         loadkwargs = dict(
             overwrite_cache=self.overwrite_cache,
             fileprefix=fileprefix,
+            chunksize=chunksize,
             virtualcache=virtualcache,
             nonvirtual_datasets=kwargs.get("nonvirtual_datasets", None),
             derivedfields_kwargs=dict(snap=self),
