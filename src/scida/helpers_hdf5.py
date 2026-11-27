@@ -218,8 +218,18 @@ def create_mergedhdf5file(
     for i, r in enumerate(result):
         for name, shape, dtype in r["datasets"]:
             if name in datasets:
+                dtype = np.dtype(dtype)
+                previous = dtypes.setdefault(name, dtype)
+                if (
+                    dtype.newbyteorder("=") != previous.newbyteorder("=")
+                    or dtype.metadata != previous.metadata
+                ):
+                    first = files[next(iter(shapes[name]))]
+                    raise ValueError(
+                        f"Incompatible dtypes for {name}: {previous} in {first} "
+                        f"and {dtype} in {files[i]}."
+                    )
                 shapes[name][i] = shape
-                dtypes[name] = dtype
 
     # get shapes of the respective chunks
     chunks = {}
@@ -260,6 +270,8 @@ def create_mergedhdf5file(
 
             # remaining datasets are created non-virtual
             groupfields_nonvirtual = [field for field in groupfields if field not in hf]
+            if not groupfields_nonvirtual:
+                continue
             for field in groupfields_nonvirtual:
                 totentries = np.array([k[1] for k in chunks[field]]).sum()
                 extrashapes = shapes[field][next(iter(shapes[field]))][1:]

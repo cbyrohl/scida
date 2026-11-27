@@ -1,3 +1,7 @@
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import h5py
 import numpy as np
 import pytest
@@ -50,6 +54,59 @@ def test_create_mergedhdf5file_handles_datasets_missing_from_some_files(tmp_path
             h5f["PartType1/ParticleIDs"][:],
             np.array([101, 102, 103], dtype=np.uint64),
         )
+
+
+@pytest.mark.parametrize("virtual", [True, False])
+def test_create_mergedhdf5file_rejects_incompatible_dtypes(tmp_path, virtual):
+    first = tmp_path / "snapshot.0.hdf5"
+    second = tmp_path / "snapshot.1.hdf5"
+    merged = tmp_path / "snapshot.hdf5"
+    for path, dtype, value in ((first, "int64", 2**32 + 1), (second, "int32", 5)):
+        with h5py.File(path, "w") as shard:
+            shard["PartType0/Masses"] = np.array([value], dtype=dtype)
+
+    with pytest.raises(
+        ValueError, match=r"Masses.*int64.*snapshot\.0.*int32.*snapshot\.1"
+    ):
+        create_mergedhdf5file(merged, [first, second], max_workers=1, virtual=virtual)
+    assert not merged.exists()
+
+
+@pytest.mark.parametrize("copy_masses", [True, False])
+def test_virtual_merge_opens_sources_only_when_copying(
+    tmp_path, monkeypatch, copy_masses
+):
+    files = [tmp_path / f"snapshot.{index}.hdf5" for index in range(2)]
+    for index, path in enumerate(files):
+        with h5py.File(path, "w") as shard:
+            shard["PartType0/Masses"] = [index + 1]
+            shard["PartType1/ParticleIDs"] = [index + 10]
+
+    opens = Counter()
+    open_hdf5 = h5py.File
+
+    def count_opens(path, *args, **kwargs):
+        if Path(path) in files:
+            opens[Path(path)] += 1
+        return open_hdf5(path, *args, **kwargs)
+
+    # Keep the metadata opens in this process so they can be counted.
+    monkeypatch.setattr("scida.helpers_hdf5.ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr("scida.helpers_hdf5.h5py.File", count_opens)
+    merged = tmp_path / "snapshot.hdf5"
+    create_mergedhdf5file(
+        merged,
+        files,
+        max_workers=1,
+        nonvirtual_datasets=["PartType0/Masses"] if copy_masses else None,
+    )
+
+    assert opens == {path: 2 if copy_masses else 1 for path in files}
+    with open_hdf5(merged, "r") as result:
+        assert bool(result["PartType0/Masses"].is_virtual) is not copy_masses
+        assert result["PartType1/ParticleIDs"].is_virtual
+        np.testing.assert_array_equal(result["PartType0/Masses"][:], [1, 2])
+        np.testing.assert_array_equal(result["PartType1/ParticleIDs"][:], [10, 11])
 
 
 @pytest.mark.parametrize(
