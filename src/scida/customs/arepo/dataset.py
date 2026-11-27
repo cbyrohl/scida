@@ -520,6 +520,10 @@ class ArepoSnapshot(SpatialCartesian3DMixin, GadgetStyleSnapshot):
         """
         Map a quantity from the group catalog to the particles based on a particle's group index.
 
+        The particle field preserves the catalog field's dtype and trailing shape.
+        Unbound particles receive -1, the maximum value of an unsigned dtype, or
+        False for a boolean field.
+
         Parameters
         ----------
         name: str
@@ -804,8 +808,6 @@ class ChainOps:
         self.kwargs = get_kwargs(
             funcs[-1]
         )  # so we can pass info from kwargs to map_halo_operation
-        if self.kwargs.get("dtype") is None:
-            self.kwargs["dtype"] = float
 
         def chained_call(*args):
             cf = None
@@ -1026,6 +1028,7 @@ def wrap_func_scalar(
     func_output_shape=(1,),
     func_output_dtype="float64",
     fill_value=0,
+    validate_dtype=False,
 ):
     """
     Wrapper for applying a function to each halo in the passed chunk.
@@ -1040,6 +1043,7 @@ def wrap_func_scalar(
     func_output_shape
     func_output_dtype
     fill_value
+    validate_dtype
 
     Returns
     -------
@@ -1048,17 +1052,39 @@ def wrap_func_scalar(
     offsets = offsets_in_chunks[block_id[0]]
     lengths = lengths_in_chunks[block_id[0]]
 
+    dtype = np.dtype(func_output_dtype)
     res = []
     for i, length in enumerate(lengths):
         o = offsets[i]
         if length == 0:
-            res.append(fill_value * np.ones(func_output_shape, dtype=func_output_dtype))
+            res.append(np.full(func_output_shape, fill_value, dtype=dtype))
             if func_output_shape == (1,):
                 res[-1] = res[-1].item()
             continue
         arrchunks = [arr[o : o + length] for arr in arrs]
-        res.append(func(*arrchunks))
-    return np.array(res)
+        value = func(*arrchunks)
+        value = getattr(value, "magnitude", value)
+        if validate_dtype and not _can_cast_group_result(np.asarray(value), dtype):
+            raise TypeError(
+                f"Grouped function returned {np.asarray(value).dtype}, which cannot "
+                f"be stored safely in the inferred dtype {dtype}. "
+                "Declare a dtype keyword argument in the function."
+            )
+        res.append(value)
+    return np.asarray(res, dtype=dtype)
+
+
+def _can_cast_group_result(value, dtype):
+    if not np.can_cast(value.dtype, dtype, casting="safe"):
+        return False
+    if value.dtype.kind not in "iu" or dtype.kind not in "fc":
+        return True
+    # NumPy allows integer-to-float casts that can lose low bits of large integers.
+    limit = 2 ** (np.finfo(dtype).nmant + 1)
+    integer_range = np.iinfo(value.dtype)
+    if integer_range.max > limit and np.any(value > limit):
+        return False
+    return integer_range.min >= -limit or np.all(value >= -limit)
 
 
 @jit(nopython=True)
@@ -1114,10 +1140,17 @@ def get_hidx_daskwrap(gidx, halocelloffsets, index_unbound=None):
 def get_haloquantity_daskwrap(
     gidx, halocelloffsets, valarr, index_unbound=9223372036854775807
 ):
+    fill_value = -1
+    if valarr.dtype.kind == "u":
+        fill_value = np.iinfo(valarr.dtype).max
+    elif valarr.dtype.kind == "b":
+        fill_value = False
+    result = np.full((gidx.size, *valarr.shape[1:]), fill_value, dtype=valarr.dtype)
+    if not gidx.size:
+        return result
     hidx = get_hidx_daskwrap(gidx, halocelloffsets, index_unbound=index_unbound)
     dmax = np.iinfo(hidx.dtype).max
     mask = ~((hidx == index_unbound) | (hidx == dmax))
-    result = -1.0 * np.ones(hidx.shape, dtype=valarr.dtype)
     result[mask] = valarr[hidx[mask]]
     return result
 
@@ -1139,26 +1172,20 @@ def compute_haloquantity(gidx, halocelloffsets, hvals, *args):
     if hasattr(hvals, "units"):
         units = hvals.units
         hvals = hvals.magnitude
-    dtype = hvals.dtype
-    # Ensure hvals has a single chunk to avoid chunk mismatch with gidx in
-    # map_blocks. hvals is per-group (small) while gidx is per-particle
-    # (large), so their dask chunk counts differ and map_blocks cannot align
-    # them unless hvals is a single block (issue #57).
-    if isinstance(hvals, da.Array):
-        hvals = hvals.rechunk({0: -1})
-    kw = dict()
-    if len(hvals.shape) == 2:
-        kw = dict(drop_axis=0, new_axis=0)
-    res = map_blocks(
+    trailing_shape = hvals.shape[1:]
+    # The per-halo catalog is a shared lookup table for all particle blocks.
+    catalog = delayed(hvals) if isinstance(hvals, da.Array) else hvals
+    return map_blocks(
         get_haloquantity_daskwrap,
         gidx,
         halocelloffsets,
-        hvals,
-        dtype=dtype,
+        catalog,
+        dtype=hvals.dtype,
         output_units=units,
-        **kw,
+        chunks=gidx.chunks + tuple((size,) for size in trailing_shape),
+        new_axis=tuple(range(1, hvals.ndim)),
+        meta=np.empty((0,) * hvals.ndim, dtype=hvals.dtype),
     )
-    return res
 
 
 @jit(nopython=True)
@@ -1219,9 +1246,7 @@ def get_localshidx(
     cont = True
     while cont and (startid < gidx_count):
         res[startid:endid] = (
-            sidx_start_idx
-            if sidx_start_idx + 1 < shcumsum.shape[0]
-            else index_unbound
+            sidx_start_idx if sidx_start_idx + 1 < shcumsum.shape[0] else index_unbound
         )
         sidx_start_idx += 1
         if sidx_start_idx < shcounts[hidx_start_idx]:
@@ -1493,7 +1518,7 @@ def map_group_operation(
         fieldnames = get_args(func)
     units = dfltkwargs.get("units", None)
     shape = dfltkwargs.get("shape", None)
-    dtype = dfltkwargs.get("dtype", "float64")
+    dtype = dfltkwargs.get("dtype")
     fill_value = dfltkwargs.get("fill_value", 0)
 
     if idxlist is not None and nmax is not None:
@@ -1529,7 +1554,8 @@ def map_group_operation(
     # shape/units inference
     infer_shape = shape is None or (isinstance(shape, str) and shape == "auto")
     infer_units = units is None
-    infer = infer_shape or infer_units
+    infer_dtype = dtype is None
+    infer = infer_shape or infer_units or infer_dtype
     if infer:
         # attempt to determine shape.
         if infer_shape:
@@ -1566,21 +1592,18 @@ def map_group_operation(
             except Exception as e:  # noqa
                 # no more logging needed here
                 pass
-        if dummyres is not None and infer_shape:
-            if np.isscalar(dummyres):
-                shape = (1,)
-            else:
-                shape = dummyres.shape
+        if dummyres is not None:
+            sample = np.asarray(getattr(dummyres, "magnitude", dummyres))
+            if infer_shape:
+                shape = sample.shape or (1,)
+            if infer_dtype:
+                dtype = sample.dtype
         if infer_shape and dummyres is None and shape is None:
             log.warning("Exception during shape inference. Using shape (1,).")
-            shape = ()
-    # unit inference
+            shape = (1,)
 
-    # Determine chunkedges automatically
-    # TODO: very messy and inefficient routine. improve some time.
-    # TODO: Set entry_bytes_out
-    nbytes_dtype_out = 4  # TODO: hardcode 4 byte output dtype as estimate for now
-    entry_nbytes_out = nbytes_dtype_out * np.prod(shape)
+    dtype = np.dtype(dtype if dtype is not None else np.float64)
+    entry_nbytes_out = dtype.itemsize * np.prod(shape)
 
     # list_chunkedges refers to bounds of index intervals to be processed together
     # if idxlist is specified, then these indices do not have to refer to group indices.
@@ -1650,11 +1673,6 @@ def map_group_operation(
     if arrdims[0] > 1:
         drop_axis = list(np.arange(1, arrdims[0]))
 
-    if dtype is None:
-        raise ValueError(
-            "dtype must be specified, dask will not be able to automatically determine this here."
-        )
-
     calc = map_blocks(
         wrap_func_scalar,
         func,
@@ -1668,6 +1686,7 @@ def map_group_operation(
         func_output_shape=shape,
         func_output_dtype=dtype,
         fill_value=fill_value,
+        validate_dtype=infer_dtype,
         output_units=units,
     )
 
