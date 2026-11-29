@@ -2,17 +2,15 @@ import logging
 
 import pytest
 
-from scida.config import get_config
+import scida.config
+
+logging.getLogger("numba").setLevel(logging.WARNING)
 
 
-numba_logger = logging.getLogger("numba")
-numba_logger.setLevel(logging.WARNING)
-
-
-@pytest.fixture(scope="function", autouse=True)
+@pytest.fixture
 def cachedir(monkeypatch, tmp_path_factory):
-    """Isolate cache for every test and reload config."""
+    """Give each dataset test its own cache and restore global config on teardown."""
     path = tmp_path_factory.mktemp("cache")
     monkeypatch.setenv("SCIDA_CACHE_PATH", str(path))
-    get_config(reload=True)
+    monkeypatch.setattr(scida.config, "_conf", {})
     return path

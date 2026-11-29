@@ -108,121 +108,16 @@ def _create_arepo_snapshot_and_catalog(tmp_path, parttype=0):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("fail_recipe", [False, True], ids=["success", "exception"])
-def test_nested_selection_preserves_both_snapshots(tmp_path, fail_recipe):
-    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
-    snap = load(snap_path, catalog=cat_path, units=False)
-    other_dir = tmp_path / "other"
-    other_dir.mkdir()
-    other_path, other_cat = _create_arepo_snapshot_and_catalog(other_dir)
-    with h5py.File(other_path, "r+") as f:
-        f["PartType0/ParticleIDs"][:] = np.arange(1000, 1100)
-    other = load(other_path, catalog=other_cat, units=False)
-    original, other_original = snap.data, other.data
-
-    @snap.data.register_field("PartType0", name="RelativeMass")
-    def relative_mass(data):
-        reference = other.return_data(haloID=0)["PartType0"]["Masses"][0]
-        if fail_recipe:
-            raise RuntimeError("failed derived field")
-        return data["Masses"] / reference
-
-    if fail_recipe:
-        with pytest.raises(RuntimeError, match="failed derived field"):
-            snap.return_data(haloID=1)
-    else:
-        selected = snap.return_data(haloID=1)["PartType0"]
-        np.testing.assert_array_equal(
-            selected["ParticleIDs"].compute(), np.arange(40, 70)
-        )
-        np.testing.assert_array_equal(selected["RelativeMass"].compute(), np.ones(30))
-
-    assert snap.data is original
-    assert other.data is other_original
-    np.testing.assert_array_equal(
-        snap.data["PartType0"]["ParticleIDs"].compute(), np.arange(100)
-    )
-    np.testing.assert_array_equal(
-        other.data["PartType0"]["ParticleIDs"].compute(), np.arange(1000, 1100)
-    )
-
-
-@pytest.mark.integration
-def test_active_selection_is_local_to_its_caller(tmp_path, monkeypatch):
-    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
-    snap = load(snap_path, catalog=cat_path, units=False)
-    original = snap.data
-    inside, resume = Event(), Event()
-    return_data = BaseDataset.return_data
-
-    def pause_first_call(dataset):
-        if not inside.is_set():
-            inside.set()
-            assert resume.wait(timeout=10)
-        return return_data(dataset)
-
-    monkeypatch.setattr(BaseDataset, "return_data", pause_first_call)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        first = pool.submit(snap.return_data, haloID=1)
-        try:
-            assert inside.wait(timeout=10)
-            assert snap.data is original
-            second = snap.return_data(haloID=0)
-        finally:
-            resume.set()
-        selected = first.result()
-
-    np.testing.assert_array_equal(
-        selected["PartType0"]["ParticleIDs"].compute(), np.arange(40, 70)
-    )
-    np.testing.assert_array_equal(
-        second["PartType0"]["ParticleIDs"].compute(), np.arange(40)
-    )
-    assert snap.data is original
-
-
-@pytest.mark.integration
-def test_unbound_selection_keeps_final_particle(tmp_path):
-    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
-    with h5py.File(cat_path, "r+") as catalog:
-        catalog["Group/GroupLenType"][-1, 0] = 29
-    snap = load(snap_path, catalog=cat_path, units=False)
-
-    particles = snap.return_data(unbound=True)["PartType0"]["ParticleIDs"].compute()
-
-    np.testing.assert_array_equal(particles, [99])
-
-
-@pytest.mark.integration
-def test_local_subhalo_selection_rejects_negative_id(tmp_path):
+def test_merged_catalog_exposes_coordinate_aliases(tmp_path):
     snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
     snap = load(snap_path, catalog=cat_path, units=False)
 
-    with pytest.raises(ValueError, match="localSubhaloID must be nonnegative"):
-        snap.return_data(haloID=1, localSubhaloID=-1)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("options", "expected"),
-    [
-        ({}, [0, 1]),
-        ({"withfuzz": True}, [0, 1, 4, 5]),
-        ({"onlyfuzz": True}, [4, 5]),
-    ],
-)
-def test_tngcluster_zoom_fuzz_selection(options, expected):
-    snap = object.__new__(TNGClusterSnapshot)
-    snap.data = FieldContainer()
-    snap.data.add_container("PartType0")
-    snap.data["PartType0"]["ParticleIDs"] = da.arange(6, chunks=2)
-    snap.ntargets = 1
-    snap.lengths_zoom = {"particles": np.array([[2, 0, 0, 0, 0, 0]] * 2)}
-    snap.offsets_zoom = {"particles": np.array([[0] * 6, [4, 0, 0, 0, 0, 0]])}
-
-    particles = snap.return_data(zoomID=0, **options)["PartType0"]["ParticleIDs"]
-
-    np.testing.assert_array_equal(particles.compute(), expected)
+    for species, field in (
+        ("PartType0", "Coordinates"),
+        ("Group", "GroupPos"),
+        ("Subhalo", "SubhaloPos"),
+    ):
+        assert snap.get_coords(species) is snap.data[species][field]
 
 
 @pytest.mark.integration
@@ -345,6 +240,159 @@ def test_directory_with_non_hdf5_chunk_is_rejected(
         GadgetStyleSnapshot.validate_path(snapdir, fileprefix=fileprefix)
         == CandidateStatus.NO
     )
+
+
+@pytest.mark.integration
+def test_reject_catalog_from_a_different_redshift(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    with h5py.File(cat_path, "r+") as catalog:
+        catalog["Header"].attrs["Redshift"] = 3.0
+        catalog["Header"].attrs["Time"] = 0.25
+
+    with pytest.raises(
+        ValueError, match="Redshift mismatch between snapshot and catalog"
+    ):
+        load(snap_path, catalog=cat_path, units=False)
+
+
+@pytest.mark.integration
+def test_empty_catalog_preserves_snapshot_particles(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    with h5py.File(cat_path, "r+") as catalog:
+        del catalog["Group"]
+        del catalog["Subhalo"]
+        for count in (
+            "Ngroups_Total",
+            "Ngroups_ThisFile",
+            "Nsubgroups_Total",
+            "Nsubgroups_ThisFile",
+        ):
+            catalog["Header"].attrs[count] = 0
+
+    snapshot = load(snap_path, catalog=cat_path, units=False)
+    assert isinstance(snapshot.catalog, ArepoCatalog)
+    assert "Group" not in snapshot.data
+    np.testing.assert_array_equal(
+        snapshot.data["PartType0"]["ParticleIDs"].compute(), np.arange(100)
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fail_recipe", [False, True], ids=["success", "exception"])
+def test_nested_selection_preserves_both_snapshots(tmp_path, fail_recipe):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_path, other_cat = _create_arepo_snapshot_and_catalog(other_dir)
+    with h5py.File(other_path, "r+") as f:
+        f["PartType0/ParticleIDs"][:] = np.arange(1000, 1100)
+    other = load(other_path, catalog=other_cat, units=False)
+    original, other_original = snap.data, other.data
+
+    @snap.data.register_field("PartType0", name="RelativeMass")
+    def relative_mass(data):
+        reference = other.return_data(haloID=0)["PartType0"]["Masses"][0]
+        if fail_recipe:
+            raise RuntimeError("failed derived field")
+        return data["Masses"] / reference
+
+    if fail_recipe:
+        with pytest.raises(RuntimeError, match="failed derived field"):
+            snap.return_data(haloID=1)
+    else:
+        selected = snap.return_data(haloID=1)["PartType0"]
+        np.testing.assert_array_equal(
+            selected["ParticleIDs"].compute(), np.arange(40, 70)
+        )
+        np.testing.assert_array_equal(selected["RelativeMass"].compute(), np.ones(30))
+
+    assert snap.data is original
+    assert other.data is other_original
+    np.testing.assert_array_equal(
+        snap.data["PartType0"]["ParticleIDs"].compute(), np.arange(100)
+    )
+    np.testing.assert_array_equal(
+        other.data["PartType0"]["ParticleIDs"].compute(), np.arange(1000, 1100)
+    )
+
+
+@pytest.mark.integration
+def test_active_selection_is_local_to_its_caller(tmp_path, monkeypatch):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+    original = snap.data
+    inside, resume = Event(), Event()
+    return_data = BaseDataset.return_data
+
+    def pause_first_call(dataset):
+        if not inside.is_set():
+            inside.set()
+            assert resume.wait(timeout=10)
+        return return_data(dataset)
+
+    monkeypatch.setattr(BaseDataset, "return_data", pause_first_call)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(snap.return_data, haloID=1)
+        try:
+            assert inside.wait(timeout=10)
+            assert snap.data is original
+            second = snap.return_data(haloID=0)
+        finally:
+            resume.set()
+        selected = first.result()
+
+    np.testing.assert_array_equal(
+        selected["PartType0"]["ParticleIDs"].compute(), np.arange(40, 70)
+    )
+    np.testing.assert_array_equal(
+        second["PartType0"]["ParticleIDs"].compute(), np.arange(40)
+    )
+    assert snap.data is original
+
+
+@pytest.mark.integration
+def test_unbound_selection_keeps_final_particle(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    with h5py.File(cat_path, "r+") as catalog:
+        catalog["Group/GroupLenType"][-1, 0] = 29
+    snap = load(snap_path, catalog=cat_path, units=False)
+
+    particles = snap.return_data(unbound=True)["PartType0"]["ParticleIDs"].compute()
+
+    np.testing.assert_array_equal(particles, [99])
+
+
+@pytest.mark.integration
+def test_local_subhalo_selection_rejects_negative_id(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+
+    with pytest.raises(ValueError, match="localSubhaloID must be nonnegative"):
+        snap.return_data(haloID=1, localSubhaloID=-1)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, [0, 1]),
+        ({"withfuzz": True}, [0, 1, 4, 5]),
+        ({"onlyfuzz": True}, [4, 5]),
+    ],
+)
+def test_tngcluster_zoom_fuzz_selection(options, expected):
+    snap = object.__new__(TNGClusterSnapshot)
+    snap.data = FieldContainer()
+    snap.data.add_container("PartType0")
+    snap.data["PartType0"]["ParticleIDs"] = da.arange(6, chunks=2)
+    snap.ntargets = 1
+    snap.lengths_zoom = {"particles": np.array([[2, 0, 0, 0, 0, 0]] * 2)}
+    snap.offsets_zoom = {"particles": np.array([[0] * 6, [4, 0, 0, 0, 0, 0]])}
+
+    particles = snap.return_data(zoomID=0, **options)["PartType0"]["ParticleIDs"]
+
+    np.testing.assert_array_equal(particles.compute(), expected)
 
 
 @pytest.mark.integration

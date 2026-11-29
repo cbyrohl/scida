@@ -86,20 +86,21 @@ include = [
 
 [tool.coverage.paths]
 source = ["src", "*/site-packages"]
-tests = ["tests", "*/tests"]
 
 [tool.coverage.run]
 branch = true
-source = ["scida", "tests"]
+source = ["scida"]
 
 [tool.pytest.ini_options]
 minversion = "6.0"
+testpaths = ["tests/unit", "tests/integration"]
+addopts = "--strict-markers"
 filterwarnings = [
     "error::DeprecationWarning"
 ]
 markers = [
-    "unit: Pure unit tests with no I/O (always run in CI)",
-    "integration: Tests using dummy/synthetic files (always run in CI)",
+    "unit: Isolated behavior with controlled inputs",
+    "integration: Tests exercising local components together using synthetic inputs",
     "external: Tests requiring SCIDA_TESTDATA_PATH (skipped without data)",
     "network: Tests requiring network access",
 ]

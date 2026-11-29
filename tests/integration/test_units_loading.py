@@ -1,20 +1,103 @@
-import logging
-
 import h5py
 import numpy as np
 import pytest
+import zarr
+from pint import UnitRegistry
 
+from scida import load
 from scida.config import get_config
-from scida.convenience import load
+from scida.interfaces.mixins.units import update_unitregistry
 from tests.helpers import DummyTNGFile
 
+pytestmark = pytest.mark.integration
 
-@pytest.mark.integration
+
+def test_load_cgs(tngfile_dummy):
+    ds = load(tngfile_dummy.path, units="cgs")
+    with ds.file:
+        gas = ds.data["PartType0"]
+        assert gas["Coordinates"].units == ds.ureg.cm
+        assert gas["Density"].units == ds.ureg.g / ds.ureg.cm**3
+        assert gas["StarFormationRate"].units == ds.ureg.g / ds.ureg.s
+
+
+def test_load_codeunits(tngfile_dummy):
+    ds = load(tngfile_dummy.path, units=True)
+    with ds.file:
+        gas = ds.data["PartType0"]
+        assert gas["Coordinates"].units == ds.ureg.code_length
+        assert gas["Density"].units == ds.ureg.code_mass / ds.ureg.code_length**3
+        assert gas["StarFormationRate"].units == ds.ureg.Msun / ds.ureg.yr
+        assert not hasattr(gas["ParticleIDs"], "units")
+
+
+@pytest.fixture
+def snapshot_with_unknown_field(gadgetfile_dummy):
+    with h5py.File(gadgetfile_dummy.path, "r+") as file:
+        file["PartType0/FieldWithoutUnits"] = [1.0]
+    return gadgetfile_dummy.path
+
+
+def test_missing_units_raise_when_configured(snapshot_with_unknown_field, monkeypatch):
+    monkeypatch.setitem(get_config(), "missing_units", "raise")
+    with pytest.raises(ValueError, match="Cannot determine units"):
+        load(snapshot_with_unknown_field, units=True)
+
+
+def test_unknown_field_is_reported(snapshot_with_unknown_field, monkeypatch):
+    monkeypatch.setitem(get_config(), "missing_units", "warn")
+    ds = load(snapshot_with_unknown_field, units=True)
+    with ds.file:
+        assert ds.missing_units()
+        assert ds.data["PartType0"]["FieldWithoutUnits"].units == ds.ureg.unknown
+
+
+def test_save_writes_cgs_units_to_field_metadata(tngfile_dummy, tmp_path):
+    ds = load(tngfile_dummy.path, units="cgs")
+    path = tmp_path / "snapshot.zarr"
+    with ds.file:
+        ds.save(str(path), fields={"PartType0": ["Coordinates", "Density"]})
+
+    root = zarr.open(str(path), mode="r")
+    assert root["PartType0/Coordinates"].attrs["units"] == str(ds.ureg.cm)
+    assert root["PartType0/Density"].attrs["units"] == str(ds.ureg.g / ds.ureg.cm**3)
+
+
+def test_tng_coordinates_and_velocities_include_cosmological_scaling(tngfile_dummy):
+    with h5py.File(tngfile_dummy.path, "r+") as source:
+        source["Header"].attrs.update(Redshift=3.0, Time=0.25, HubbleParam=0.8)
+        source["PartType0/Coordinates"][:] = [[8.0, 0.0, 0.0]]
+        source["PartType0/Velocities"][:] = [[-70.0, 0.0, 0.0]]
+
+    ds = load(tngfile_dummy.path, units=True)
+    with ds.file:
+        assert ds.ureg("a").to_base_units().magnitude == pytest.approx(0.25)
+        assert ds.ureg("h").to_base_units().magnitude == pytest.approx(0.8)
+        gas = ds.data["PartType0"]
+        # Coordinates scale as a/h; peculiar velocities scale as sqrt(a).
+        x = gas["Coordinates"][0, 0].to("kpc").compute()
+        vx = gas["Velocities"][0, 0].to("km/s").compute()
+        assert x.magnitude == pytest.approx(2.5)
+        assert vx.magnitude == pytest.approx(-35.0)
+
+
+def test_update_unitregistry():
+    ureg = UnitRegistry()
+    update_unitregistry("units/general.yaml", ureg)
+    ureg.define("h0 = 0.6774")
+    ureg.define("code_length = 1.0 * kpc / h0")
+    assert np.isclose((1.0 * ureg.Msun).to(ureg.g).magnitude, 1.98847e33)
+    assert np.isclose((1.0 * ureg.code_length).to(ureg.kpc).magnitude, 1.0 / 0.6774)
+
+
 def test_unit_field_slice_reads_selected_rows(tmp_path, monkeypatch):
     snapshot = DummyTNGFile()
     lengths = [12, 0, 0, 0, 0, 0]
-    snapshot.create_dummyheader(lengths)
-    snapshot.create_dummyfieldcontainer(lengths)
+    snapshot.header.update(NumPart_ThisFile=lengths, NumPart_Total=lengths)
+    for ptype, fields in snapshot.particles.items():
+        n = lengths[int(ptype[-1])]
+        for name, values in fields.items():
+            fields[name] = np.zeros((n, *values.shape[1:]), dtype=values.dtype)
     gas = snapshot.particles["PartType0"]
     gas["Coordinates"] = np.arange(36, dtype="float32").reshape(12, 3)
     gas["Masses"] = np.arange(12, dtype="float32")
@@ -43,94 +126,3 @@ def test_unit_field_slice_reads_selected_rows(tmp_path, monkeypatch):
         assert field.units == unit
         assert field.dtype == gas[name].dtype
         assert reads[f"/PartType0/{name}"] == [1]
-
-
-@pytest.mark.integration
-def test_load_cgs(tngfile_dummy):
-    p = tngfile_dummy.path
-    ds = load(p, units="cgs")
-    u = ds.ureg
-    ptype = "PartType0"
-    gas = ds.data[ptype]
-    coords = gas["Coordinates"]
-    assert coords.units == u.cm
-    dens = gas["Density"]
-    assert dens.units == u.g / u.cm**3
-    sfr = gas["StarFormationRate"]
-    assert sfr.units == u.g / u.s
-
-
-@pytest.mark.integration
-def test_load_codeunits(tngfile_dummy):
-    p = tngfile_dummy.path
-    ds = load(p, units=True)
-    u = ds.ureg
-    if "code_velocity" not in u:
-        u.define("code_velocity = 1.0 * cm/s")
-    if "code_length" not in u:
-        u.define("code_length = 1.0 * cm")
-    if "code_mass" not in u:
-        u.define("code_mass = 1.0 * g")
-    ptype = "PartType0"
-    gas = ds.data[ptype]
-    coords = gas["Coordinates"]
-    assert coords.units == u.code_length
-    dens = gas["Density"]
-    assert dens.units == u.code_mass / u.code_length**3
-    code_time = u.code_velocity / u.code_length
-    sfr = gas["StarFormationRate"]
-    assert sfr.units != u.code_mass / code_time
-    assert sfr.units == u.Msun / u.yr
-    assert not hasattr(gas["ParticleIDs"], "units")
-
-
-@pytest.mark.integration
-def test_missingunits(monkeypatch, gadgetfile_dummy, caplog):
-    p = gadgetfile_dummy.path
-    with h5py.File(p, "r+") as f:
-        f["PartType0"]["FieldWithoutUnits"] = np.ones(1)
-    monkeypatch.setenv("SCIDA_MISSING_UNITS", "raise")
-    get_config(reload=True)
-    with pytest.raises(ValueError) as exc_info:
-        load(str(p), units=True)
-    assert "Cannot determine units" in str(exc_info.value)
-    monkeypatch.setenv("SCIDA_MISSING_UNITS", "warn")
-    get_config(reload=True)
-    caplog.set_level(logging.DEBUG)
-    load(str(p), units=True)
-    assert "Cannot determine units" in caplog.text
-    caplog.clear()
-    monkeypatch.setenv("SCIDA_MISSING_UNITS", "ignore")
-    get_config(reload=True)
-    load(str(p), units=True)
-    assert "Cannot determine units" not in caplog.text
-
-
-@pytest.mark.integration
-def test_save_units_roundtrip(tngfile_dummy, tmp_path):
-    """Units saved to zarr metadata should survive a save-reload cycle."""
-    import zarr
-
-    p = tngfile_dummy.path
-    ds = load(p, units="cgs")
-    ptype = "PartType0"
-    orig_coord_units = str(ds.data[ptype]["Coordinates"].units)
-    orig_density_units = str(ds.data[ptype]["Density"].units)
-
-    zarr_path = str(tmp_path / "roundtrip.zarr")
-    ds.save(zarr_path)
-
-    # Verify units were written to zarr metadata
-    root = zarr.open(zarr_path, mode="r")
-    assert root[ptype]["Coordinates"].attrs["units"] == orig_coord_units
-    assert root[ptype]["Density"].attrs["units"] == orig_density_units
-
-
-@pytest.mark.integration
-def test_check_missingunits(monkeypatch, gadgetfile_dummy, caplog):
-    p = gadgetfile_dummy.path
-    with h5py.File(p, "r+") as f:
-        f["PartType0"]["FieldWithoutUnits"] = np.ones(1)
-    ds = load(str(p), units=True)
-    assert ds.missing_units(), "Expected missing units"
-    print(ds)

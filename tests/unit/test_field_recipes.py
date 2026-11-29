@@ -110,3 +110,27 @@ class TestRegisterField:
             return da.ones(5)
 
         assert "my_field" in fc._fieldrecipes
+
+
+@pytest.mark.unit
+def test_dependent_recipes_are_lazy_and_cached():
+    gas = FieldContainer()
+    gas["mass"] = da.from_array([2, 3], chunks=1)
+    calls = []
+
+    @gas.register_field()
+    def double_mass(data):
+        calls.append("double_mass")
+        return 2 * data["mass"]
+
+    @gas.register_field()
+    def triple_mass(data):
+        return data["double_mass"] + data["mass"]
+
+    assert "triple_mass" in gas.keys()
+    assert calls == []
+    with pytest.raises(KeyError):
+        gas.get("double_mass", allow_derived=False)
+    np.testing.assert_array_equal(gas["triple_mass"].compute(), [6, 9])
+    np.testing.assert_array_equal(gas["double_mass"].compute(), [4, 6])
+    assert calls == ["double_mass"]
