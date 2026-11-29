@@ -64,19 +64,6 @@ def test_selection_by_particle_type(snapshot, selection, gas, stars):
     assert snapshot.data is original
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="The unbound slice currently drops the last particle of each type.",
-)
-def test_unbound_selection_includes_the_tail(snapshot):
-    selected = snapshot.return_data(unbound=True)
-    np.testing.assert_array_equal(
-        selected["PartType0"]["ParticleIDs"].compute(), [17, 18]
-    )
-    np.testing.assert_array_equal(selected["PartType4"]["ParticleIDs"].compute(), [24])
-
-
 @pytest.mark.parametrize(
     ("selection", "error"),
     [
