@@ -108,19 +108,6 @@ def _create_arepo_snapshot_and_catalog(tmp_path, parttype=0):
 
 
 @pytest.mark.integration
-def test_merged_catalog_exposes_coordinate_aliases(tmp_path):
-    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
-    snap = load(snap_path, catalog=cat_path, units=False)
-
-    for species, field in (
-        ("PartType0", "Coordinates"),
-        ("Group", "GroupPos"),
-        ("Subhalo", "SubhaloPos"),
-    ):
-        assert snap.get_coords(species) is snap.data[species][field]
-
-
-@pytest.mark.integration
 def test_subhaloid_small_chunksize(tmp_path):
     """Test that SubhaloID computes correctly with small dask chunk sizes (issue #57)."""
     snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
@@ -432,3 +419,16 @@ def test_catalog_lookup_preserves_parent_path(tmp_path, entry):
         np.testing.assert_array_equal(
             ds.data["PartType0"]["GroupID"].compute(), expected
         )
+
+
+@pytest.mark.integration
+def test_merged_catalog_exposes_coordinate_aliases(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+
+    for species, field in (
+        ("PartType0", "Coordinates"),
+        ("Group", "GroupPos"),
+        ("Subhalo", "SubhaloPos"),
+    ):
+        assert snap.get_coords(species) is snap.data[species][field]
