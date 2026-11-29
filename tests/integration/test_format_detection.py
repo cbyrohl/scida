@@ -11,7 +11,7 @@ from scida.discovertypes import _determine_type
 @pytest.mark.integration
 def test_swift_marker_beats_generic_arepo_series_shape(monkeypatch, tmp_path):
     for i in range(2):
-        with h5py.File(tmp_path / f"flamingo_0042.{i}.hdf5", "w") as f:
+        with h5py.File(tmp_path / f"snap_0042.{i}.hdf5", "w") as f:
             header = f.create_group("Header")
             header.attrs["NumFilesPerSnapshot"] = 1
             header.attrs["NumPart_ThisFile"] = np.zeros(6, dtype="u8")
