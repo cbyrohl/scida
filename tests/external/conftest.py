@@ -35,3 +35,8 @@ def testdata_illustrissnapshot_withcatalog(request) -> ArepoSnapshot:
     snappath, grouppath = request.param[0], request.param[1]
     snp = load(snappath, catalog=grouppath)
     return snp
+
+
+@pytest.fixture(autouse=True)
+def isolate_dataset_cache(cachedir):
+    """Give each snapshot regression a cold cache."""

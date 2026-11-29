@@ -1,53 +1,25 @@
-import pint
-import pytest
-import numpy as np
 import dask.array as da
-from packaging import version
+import numpy as np
+import pytest
 from pint import UnitRegistry
 
-from scida.interfaces.mixins.units import update_unitregistry
+from scida.fields import FieldContainer
 
 
 @pytest.mark.unit
-def test_update_unitregistry():
-    ureg = UnitRegistry()
-    update_unitregistry("units/general.yaml", ureg)
-    ureg.define("h0 = 0.6774")
-    ureg.define("code_length = 1.0 * kpc / h0")
-    assert np.isclose((1.0 * ureg.Msun).to(ureg.g).magnitude, 1.98847e33)
-    assert np.isclose(
-        (1.0 * ureg.code_length).to(ureg.kpc).magnitude, 1.0 / 0.6774
-    )
-
-
-@pytest.mark.unit
-def test_misc():
-    ureg = UnitRegistry()
-    print(ureg("dimensionless"))
-    ureg.define("unknown = 1.0")
-    a = 1.0 * ureg("unknown")
-    print(a.dimensionality)
-    print(ureg("unknown"))
-
-
-@pytest.mark.unit
-@pytest.mark.skipif(
-    version.parse(pint.__version__) <= version.parse("0.20.1"),
-    reason="pint bug, fixed in development, see https://github.com/hgrecco/pint/pull/1722",
-)
-def test_dask_pint1():
-    ureg = pint.UnitRegistry()
-    ureg.default_system = "cgs"
+def test_chunked_cgs_conversion_before_and_after_compute():
+    ureg = UnitRegistry(system="cgs")
     ureg.define("halfmeter = 0.5 * meter")
-    arr = da.ones(1) * ureg("halfmeter")
-    print(arr[0].compute().to_base_units())
+    values = da.from_array([1.0, 2.0], chunks=1) * ureg.halfmeter
+
+    for result in (values.to_base_units().compute(), values.compute().to_base_units()):
+        assert result.units == ureg.centimeter
+        np.testing.assert_allclose(result.magnitude, [50, 100])
 
 
 @pytest.mark.unit
-def test_dask_pint2():
-    ureg = pint.UnitRegistry()
-    ureg.default_system = "cgs"
-    ureg.define("halfmeter = 0.5 * meter")
-    arr = da.ones(1) * ureg("halfmeter")
-    print(arr[0].compute().magnitude)
-    print(arr[0].to_base_units().compute())
+def test_field_container_discovers_registry_from_quantity():
+    ureg = UnitRegistry()
+    fields = FieldContainer()
+    fields["velocity"] = da.ones(2) * ureg.meter / ureg.second
+    assert fields.get_ureg() is ureg

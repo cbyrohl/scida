@@ -43,25 +43,21 @@ class TestGetContainerFromPath:
 
 
 @pytest.mark.unit
-class TestParseSize:
-    """Test parse_size with inputs matching actual usage (dask chunk-size format).
-
-    Note: parse_size has a known limitation where the number of numeric digits
-    must equal the number of unit characters for correct parsing. Tests use
-    inputs that satisfy this constraint, matching real-world usage like "128MiB".
-    """
-
-    def test_mebibytes(self):
-        assert parse_size("128MiB") == 128 * 1024**2
-
-    def test_gibibytes(self):
-        assert parse_size("100GiB") == 100 * 1024**3
-
-    def test_kilobytes(self):
-        assert parse_size("10KB") == 10_000
-
-    def test_megabytes(self):
-        assert parse_size("10MB") == 10_000_000
+@pytest.mark.parametrize(
+    "text, size",
+    [
+        ("100B", 100),
+        ("512KB", 512_000),
+        ("2.5MB", 2_500_000),
+        ("4GB", 4_000_000_000),
+        ("2TB", 2_000_000_000_000),
+        ("1KiB", 1024),
+        ("500MIB", 500 * 1024**2),
+        ("1.5 GiB", 1.5 * 1024**3),
+    ],
+)
+def test_parse_size(text, size):
+    assert parse_size(text) == size
 
 
 @pytest.mark.unit

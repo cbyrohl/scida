@@ -99,7 +99,7 @@ def get_docfiles():
 
 @pytest.mark.xfail
 @get_docfiles()
-def test_docs(mddocfile):
+def test_docs(mddocfile, cachedir):
     mddocfile.replace_line(
         'load("./snapdir_030")',
         'load("TNG50-4_snapshot")',

@@ -7,96 +7,54 @@ import pytest
 import zarr
 
 from scida import load
+from scida.fields import FieldContainer
 from scida.interface import BaseDataset
 
-
-@pytest.mark.unit
-class TestSaveSafetyCheck:
-    """Test that save() refuses to overwrite non-zarr directories."""
-
-    def _make_dataset(self):
-        """Create a minimal BaseDataset with empty data for testing save()."""
-        from scida.fields import FieldContainer
-
-        ds = BaseDataset.__new__(BaseDataset)
-        ds.data = FieldContainer()
-        ds.header = {}
-        ds.config = {}
-        ds.parameters = {}
-        return ds
-
-    def test_refuses_nonempty_nonzarr_dir(self, tmp_path):
-        notzarr = tmp_path / "mydir"
-        notzarr.mkdir()
-        (notzarr / "important.txt").write_text("data")
-
-        ds = self._make_dataset()
-        with pytest.raises(ValueError, match="is not a zarr group"):
-            ds.save(str(notzarr))
-
-    def test_allows_empty_dir(self, tmp_path):
-        emptydir = tmp_path / "emptydir"
-        emptydir.mkdir()
-
-        ds = self._make_dataset()
-        ds.save(str(emptydir))
-        # Should succeed and create a zarr group marker
-        assert (emptydir / ".zgroup").exists()
-
-    def test_allows_existing_zarr_group(self, tmp_path):
-        zarrdir = tmp_path / "zarrdir"
-        zarrdir.mkdir()
-        (zarrdir / ".zgroup").write_text("{}")
-
-        ds = self._make_dataset()
-        ds.save(str(zarrdir))
-        assert (zarrdir / ".zgroup").exists()
-
-    def test_allows_existing_zarr_array(self, tmp_path):
-        zarrdir = tmp_path / "zarrarray"
-        zarrdir.mkdir()
-        (zarrdir / ".zarray").write_text("{}")
-
-        ds = self._make_dataset()
-        ds.save(str(zarrdir))
-
-    def test_overwrite_false_skips_check(self, tmp_path):
-        notzarr = tmp_path / "mydir"
-        notzarr.mkdir()
-        (notzarr / "important.txt").write_text("data")
-
-        ds = self._make_dataset()
-        # overwrite=False should not trigger the safety check
-        # (it may fail for other zarr-related reasons, but not our safety check)
-        try:
-            ds.save(str(notzarr), overwrite=False)
-        except ValueError as e:
-            if "is not a zarr group" in str(e):
-                pytest.fail("Safety check incorrectly triggered when overwrite=False")
-
-    def test_nonexistent_path_proceeds(self, tmp_path):
-        newdir = tmp_path / "newzarr"
-
-        ds = self._make_dataset()
-        ds.save(str(newdir))
-        assert (newdir / ".zgroup").exists()
-
-    def test_preserves_nonempty_nonzarr_dir(self, tmp_path):
-        """Verify the directory contents are NOT deleted when save is rejected."""
-        notzarr = tmp_path / "mydir"
-        notzarr.mkdir()
-        (notzarr / "important.txt").write_text("data")
-
-        ds = self._make_dataset()
-        with pytest.raises(ValueError, match="is not a zarr group"):
-            ds.save(str(notzarr))
-
-        # The original file must still exist
-        assert (notzarr / "important.txt").exists()
-        assert (notzarr / "important.txt").read_text() == "data"
+pytestmark = pytest.mark.integration
 
 
-@pytest.mark.integration
+@pytest.fixture
+def dataset():
+    ds = BaseDataset.__new__(BaseDataset)
+    ds.data = FieldContainer()
+    ds.header = {}
+    ds.config = {}
+    ds.parameters = {}
+    return ds
+
+
+@pytest.mark.parametrize("kind", ["new", "empty", ".zgroup", ".zarray"])
+def test_save_initializes_zarr_group(dataset, tmp_path, kind):
+    target = tmp_path / "output.zarr"
+    if kind != "new":
+        target.mkdir()
+    if kind.startswith("."):
+        (target / kind).write_text("{}")
+
+    dataset.save(str(target))
+    assert (target / ".zgroup").is_file()
+
+
+def test_overwrite_refuses_nonempty_directory_and_preserves_files(dataset, tmp_path):
+    original = tmp_path / "important.txt"
+    original.write_text("keep me")
+    with pytest.raises(ValueError, match="is not a zarr group"):
+        dataset.save(str(tmp_path), overwrite=True)
+
+    assert original.read_text() == "keep me"
+    assert list(tmp_path.glob(".z*")) == []
+
+
+def test_save_without_overwrite_preserves_unrelated_files(dataset, tmp_path):
+    original = tmp_path / "important.txt"
+    original.write_text("keep me")
+
+    dataset.save(str(tmp_path), overwrite=False)
+
+    assert original.read_text() == "keep me"
+    assert (tmp_path / ".zgroup").is_file()
+
+
 @pytest.mark.parametrize("nested_source", [False, True])
 @pytest.mark.parametrize("use_symlink", [False, True])
 def test_refuses_to_save_over_source_zarr_store(tmp_path, use_symlink, nested_source):
@@ -119,7 +77,6 @@ def test_refuses_to_save_over_source_zarr_store(tmp_path, use_symlink, nested_so
     np.testing.assert_array_equal(source["a/c"][:], [4, 5, 6])
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("use_symlink", [False, True])
 def test_refuses_to_overwrite_child_of_source_zarr_store(tmp_path, use_symlink):
     store = tmp_path / "source.zarr"
@@ -140,7 +97,6 @@ def test_refuses_to_overwrite_child_of_source_zarr_store(tmp_path, use_symlink):
     np.testing.assert_array_equal(dataset.data["a"]["c"].compute(), [4, 5, 6])
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("source_name", "destination_name", "overwrite"),
     [("nested", "", False), ("data-extra", "data", True), ("", "output", True)],
@@ -186,7 +142,6 @@ def assert_previous_store(destination):
     np.testing.assert_array_equal(previous["original/speed"][:], [7, 8])
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("fields", "error"),
     [("invalid", ValueError), ({"gas": ["mass", "missing"]}, KeyError)],
@@ -199,7 +154,6 @@ def test_failed_selection_keeps_previous_store(saved_dataset, fields, error):
     assert_previous_store(destination)
 
 
-@pytest.mark.integration
 def test_failed_computation_keeps_previous_store(saved_dataset):
     dataset, destination = saved_dataset
     original_paths = set(destination.parent.iterdir())
@@ -216,7 +170,6 @@ def test_failed_computation_keeps_previous_store(saved_dataset):
     assert set(destination.parent.iterdir()) == original_paths
 
 
-@pytest.mark.integration
 def test_successful_overwrite_replaces_previous_store(saved_dataset):
     dataset, destination = saved_dataset
     dataset.save(
@@ -235,7 +188,6 @@ def test_successful_overwrite_replaces_previous_store(saved_dataset):
     np.testing.assert_array_equal(saved["derived/double_mass"][:], [4, 6])
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("fail_restore", [False, True], ids=["restore", "keep-backup"])
 def test_failed_publication_preserves_previous_store(
     saved_dataset, monkeypatch, fail_restore
@@ -266,7 +218,6 @@ def test_failed_publication_preserves_previous_store(
         assert set(destination.parent.iterdir()) == original_paths
 
 
-@pytest.mark.integration
 def test_overwrite_preserves_regular_file_and_symlink(saved_dataset, tmp_path):
     dataset, destination = saved_dataset
     plain_file = tmp_path / "file"
@@ -283,7 +234,6 @@ def test_overwrite_preserves_regular_file_and_symlink(saved_dataset, tmp_path):
     assert_previous_store(destination)
 
 
-@pytest.mark.integration
 def test_overwrite_detects_destination_replaced_during_computation(saved_dataset):
     dataset, destination = saved_dataset
     original = destination.with_name("original.zarr")

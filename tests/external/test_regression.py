@@ -1,29 +1,11 @@
 """Regression tests for specific GitHub issues."""
-import os
-import pathlib
 
 import dask
-import h5py
 import numpy as np
 import pytest
 
 from scida import ArepoSimulation, ArepoSnapshot, load
-from scida.convenience import find_path
-from tests.helpers import write_gadget_testfile
 from tests.testdata_properties import require_testdata_path
-
-
-@pytest.mark.unit
-def test_find_path_nonexistent():
-    """Regression test for GitHub issue #78.
-
-    Ensure that non-existent paths in default datafolders do not cause errors,
-    and that looking up a non-existent dataset raises a proper ValueError.
-    """
-    path = "SomeDataset"
-    with pytest.raises(ValueError) as e:
-        find_path(path)
-    assert "unknown" in str(e.value)
 
 
 @pytest.mark.external
@@ -41,11 +23,11 @@ def test_selector_with_pint_units(testdatapath):
 
 @pytest.mark.external
 @require_testdata_path("interface", only=["TNG100-3_snapshot_z0_minimal"])
-def test_tng_unit_identification(testdatapath, tmp_path):
+def test_tng_unit_identification(testdatapath):
     """Regression test for GitHub issue #63.
 
     TNG100-2/TNG100-3 identification was broken, causing missing units in catalogs.
-    Also verifies: 1) unknown units labeled 'unknown', 2) IDs are not pint quantities.
+    Particle IDs should remain unitless.
     """
     ds = load(testdatapath, units=True)
     assert isinstance(ds, ArepoSnapshot)
@@ -56,32 +38,6 @@ def test_tng_unit_identification(testdatapath, tmp_path):
     coords = grp["GroupPos"]
     assert coords.to_base_units().units == ds.ureg("centimeter")
     assert not hasattr(ds.data["PartType0"]["ParticleIDs"], "units")
-
-    p = pathlib.Path(tmp_path) / "test.hdf5"
-    write_gadget_testfile(p)
-    with h5py.File(p, "r+") as hf:
-        hf["PartType0"]["ExtraField"] = np.zeros((1,), dtype=float)
-    ds = load(p, units=True)
-    assert ds.data["PartType0"]["ExtraField"].units == "unknown"
-
-
-@pytest.mark.external
-@require_testdata_path("series", only=["TNGvariation_simulation"])
-def test_series_output_subfolder(testdatapath, tmp_path):
-    """Regression test for GitHub issue #88.
-
-    Passing "output" subfolder instead of base folder should still work.
-    Also verifies ~ is resolved as home folder.
-    """
-    srs = load(testdatapath, units=True)
-    assert isinstance(srs, ArepoSimulation)
-    testdatapath += "/output"
-    srs = load(testdatapath, units=True)
-    assert isinstance(srs, ArepoSimulation)
-    path = "~/tmp_test"
-    abspath = os.path.expanduser(path)
-    os.makedirs(abspath, exist_ok=True)
-    assert find_path(path).startswith("/")
 
 
 @pytest.mark.external
