@@ -5,6 +5,7 @@ Helper functions for hdf5 and zarr file processing.
 from __future__ import annotations
 
 import logging
+import os
 import posixpath
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -140,26 +141,31 @@ def virtual_concat(field, hf, chunks, shapes, dtypes, files):
     totentries = np.array([k[1] for k in chunks[field]]).sum()
     newshape = (totentries,) + shapes[field][next(iter(shapes[field]))][1:]
 
-    # create virtual sources
-    vsources = []
-    for k in shapes[field]:
-        vsources.append(
-            h5py.VirtualSource(
-                files[k],
-                name=field,
-                shape=shapes[field][k],
-                dtype=dtypes[field],
-            )
-        )
-    layout = h5py.VirtualLayout(shape=tuple(newshape), dtype=dtypes[field])
-
-    # fill virtual dataset
+    # Each shard contributes its whole field as a contiguous slab of rows.
+    layout = h5py.VirtualLayout(
+        shape=tuple(newshape), dtype=dtypes[field], filename=hf.filename
+    )
+    # Reuse the destination dataspace. HDF5 copies its selection into each mapping.
+    destination = h5py.h5s.create_simple(tuple(newshape))
+    trailing_shape = tuple(newshape[1:])
+    field_name = field.encode("utf-8")
+    target_filename = os.fsencode(hf.filename)
     offset = 0
-    for vsource in vsources:
-        length = vsource.shape[0]
-        layout[offset : offset + length] = vsource
-        offset += length
-    assert newshape[0] == offset  # make sure we filled the array up fully.
+    for index, shape in shapes[field].items():
+        if 0 in shape or shape[1:] != trailing_shape or os.name != "posix":
+            # Delegate unusual shapes and platform-specific path encoding to h5py.
+            source = h5py.VirtualSource(files[index], name=field, shape=shape)
+            layout[offset : offset + shape[0]] = source
+        else:
+            start = (offset,) + (0,) * (len(shape) - 1)
+            destination.select_hyperslab(start, (1,) * len(shape), block=shape)
+            source_space = h5py.h5s.create_simple(shape)
+            filename = os.fsencode(files[index])
+            if filename == target_filename:
+                filename = b"."
+            layout.dcpl.set_virtual(destination, filename, field_name, source_space)
+        offset += shape[0]
+    assert offset == newshape[0]
     hf.create_virtual_dataset(field, layout)
 
 
