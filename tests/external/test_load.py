@@ -1,5 +1,4 @@
 import os
-import pathlib
 from unittest.mock import MagicMock, patch
 
 import h5py
@@ -137,8 +136,11 @@ def test_load_cachefail(cachedir, testdatapath, caplog):
     ds.file.close()
     with h5py.File(fp, "r+") as f:
         del f.attrs["_cachingcomplete"]
-    load(testdatapath, **loadkwargs)
-    assert "Invalid cache file, attempting to create new one." in caplog.text
+    caplog.clear()
+    ds = load(testdatapath, **loadkwargs)
+    assert "Ignoring invalid cache %s: Incomplete cache file" % fp in caplog.text
+    assert ds.file.filename == fp
+    assert ds.file.attrs["_cachingcomplete"]
 
 
 @pytest.mark.external

@@ -9,16 +9,17 @@ import h5py
 import numpy as np
 import pytest
 
+from scida.config import get_config
 from scida.helpers_misc import hash_path
 from scida.interface import Dataset
 from scida.io._base import ChunkedHDF5Loader, InvalidCacheError
 from scida.misc import CACHE_FORMAT_VERSION, find_precached_file, return_hdf5cachepath
 from tests.helpers import DummyGadgetSnapshotFile
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _make_chunked_snapshot(directory, nchunks=2):
     """Create a multi-chunk Gadget snapshot directory and return the dir path."""
@@ -220,10 +221,14 @@ class TestFindPrecachedFile:
         result = find_precached_file("somehash", "hdf5", str(deep), max_depth=10)
         assert result == str(fp)
 
+
 class TestChunkedLoaderPrecache:
     """Integration tests for ChunkedHDF5Loader pre-cache behavior."""
 
-    def test_chunked_loader_uses_precache(self, tmp_path, cachedir):
+    @pytest.mark.parametrize("user_cache_configured", [False, True])
+    def test_chunked_loader_uses_precache(
+        self, tmp_path, monkeypatch, user_cache_configured
+    ):
         """When user cache is absent, loader should use a valid pre-cache."""
         snap_dir = tmp_path / "sim" / "output" / "snapdir_000"
         _make_chunked_snapshot(snap_dir, nchunks=2)
@@ -240,13 +245,53 @@ class TestChunkedLoaderPrecache:
 
         # Remove the user cache
         os.remove(user_cachefp)
+        if not user_cache_configured:
+            monkeypatch.delitem(get_config(), "cache_path")
 
-        # Now load again — should use pre-cache
-        loader2 = ChunkedHDF5Loader(str(snap_dir))
-        data, metadata = loader2.load(fileprefix="snap_000", chunksize="auto")
-        assert data is not None
+        # Dataset passes creation-only options through the public loading path.
+        ds = Dataset(
+            str(snap_dir),
+            fileprefix="snap_000",
+            nonvirtual_datasets=["PartType0/Coordinates"],
+        )
+        assert ds.file.filename == precache_fp
+        np.testing.assert_array_equal(
+            ds.data["PartType0"]["Coordinates"].compute(), np.zeros((2, 3))
+        )
         # Pre-cache was used directly (early return); user cache was never created.
         assert not os.path.isfile(user_cachefp)
+
+    def test_uncached_dataset_uses_temporary_file(self, tmp_path, monkeypatch):
+        snap_dir = _make_chunked_snapshot(tmp_path / "sim" / "snapdir_000")
+        monkeypatch.delitem(get_config(), "cache_path")
+        ds = Dataset(snap_dir, fileprefix="snap_000")
+        assert ds.file.filename == ds.tempfile.name
+        assert ds.data["PartType0"]["ParticleIDs"].compute().size == 2
+
+    @pytest.mark.parametrize("invalid", ["truncated", "stale", "incomplete"])
+    def test_metadata_ignores_invalid_precache(self, tmp_path, invalid):
+        snap_dir = _make_chunked_snapshot(tmp_path / "sim" / "snapdir_000")
+        hsh = hash_path(os.path.join(snap_dir, "snap_000"))
+        shared = pathlib.Path(_create_precache_hdf5(snap_dir, hsh))
+        if invalid == "truncated":
+            shared.write_bytes(b"truncated HDF5")
+        else:
+            with h5py.File(shared, "w") as hf:
+                hf.attrs["_cachingcomplete"] = invalid != "incomplete"
+                hf.attrs["_cache_format_version"] = (
+                    CACHE_FORMAT_VERSION - 1
+                    if invalid == "stale"
+                    else CACHE_FORMAT_VERSION
+                )
+                hf.create_group("Header").attrs["NumFilesPerSnapshot"] = 99
+        original = shared.read_bytes()
+        loader = ChunkedHDF5Loader(snap_dir)
+        metadata = loader.load_metadata(fileprefix="snap_000")
+        assert metadata["/Header"]["NumFilesPerSnapshot"] == 2
+        assert not os.path.exists(return_hdf5cachepath(snap_dir, fileprefix="snap_000"))
+        ds = Dataset(snap_dir, fileprefix="snap_000")
+        assert ds._metadata_raw["/Header"]["NumFilesPerSnapshot"] == 2
+        assert shared.read_bytes() == original
 
     def test_chunked_loader_prefers_user_cache(self, tmp_path, cachedir):
         """When user cache exists, pre-cache is ignored."""
@@ -338,9 +383,7 @@ class TestSeriesPrecache:
             cache_content = json.load(f)
 
         hsh = hash_path("".join([str(p) for p in paths]))
-        precache_fp = _create_precache_json(
-            str(paths[0]), hsh, cache_content, depth=3
-        )
+        precache_fp = _create_precache_json(str(paths[0]), hsh, cache_content, depth=3)
 
         # Remove user cache
         os.remove(user_fp)
@@ -354,10 +397,9 @@ class TestSeriesPrecache:
         assert series2.metadata is not None
         assert series2._metadatafile == precache_fp
 
-    def test_series_precache_never_deleted_on_version_mismatch(
-        self, tmp_path, cachedir
-    ):
-        """A pre-cache with wrong version must NOT be deleted."""
+    @pytest.mark.parametrize("invalid", ["stale", "truncated", "missing_snapshot"])
+    def test_series_invalid_precache_preserved(self, tmp_path, cachedir, invalid):
+        """Rebuild invalid shared metadata in the user's cache."""
         from scida.series import DatasetSeries
 
         snap_dirs = []
@@ -373,12 +415,15 @@ class TestSeriesPrecache:
         with open(user_fp, "r") as f:
             cache_content = json.load(f)
 
-        # Tamper version and place as pre-cache
-        cache_content["_cache_format_version"] = CACHE_FORMAT_VERSION + 99
+        if invalid == "stale":
+            cache_content["_cache_format_version"] = CACHE_FORMAT_VERSION + 99
+        elif invalid == "missing_snapshot":
+            del cache_content["1"]
         hsh = hash_path("".join([str(p) for p in paths]))
-        precache_fp = _create_precache_json(
-            str(paths[0]), hsh, cache_content, depth=3
-        )
+        precache_fp = _create_precache_json(str(paths[0]), hsh, cache_content, depth=3)
+        if invalid == "truncated":
+            pathlib.Path(precache_fp).write_bytes(b'{"0":')
+        original = pathlib.Path(precache_fp).read_bytes()
 
         # Remove user cache so __init__ picks up the pre-cache
         os.remove(user_fp)
@@ -386,11 +431,11 @@ class TestSeriesPrecache:
         if os.path.isdir(user_dir) and not os.listdir(user_dir):
             os.rmdir(user_dir)
 
-        # Re-create series — version mismatch on pre-cache
+        # Re-create the series with only the invalid shared file in place.
         series2 = DatasetSeries(paths, datasetclass=Dataset, lazy=True)
-        assert series2.metadata is not None
+        assert series2.metadata == series.metadata
         # The pre-cache must still exist (never deleted)
-        assert os.path.isfile(precache_fp)
+        assert pathlib.Path(precache_fp).read_bytes() == original
         # The new metadata was written to the user cache, not the pre-cache
         assert series2._metadatafile != precache_fp
 
