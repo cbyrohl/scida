@@ -6,6 +6,43 @@ import pytest
 
 from scida.config import get_config
 from scida.convenience import load
+from tests.helpers import DummyTNGFile
+
+
+@pytest.mark.integration
+def test_unit_field_slice_reads_selected_rows(tmp_path, monkeypatch):
+    snapshot = DummyTNGFile()
+    lengths = [12, 0, 0, 0, 0, 0]
+    snapshot.create_dummyheader(lengths)
+    snapshot.create_dummyfieldcontainer(lengths)
+    gas = snapshot.particles["PartType0"]
+    gas["Coordinates"] = np.arange(36, dtype="float32").reshape(12, 3)
+    gas["Masses"] = np.arange(12, dtype="float32")
+    snapshot.write(tmp_path / "snapshot.hdf5")
+    ds = load(snapshot.path, units=True)
+
+    reads = {}
+    getitem = h5py.Dataset.__getitem__
+
+    def record_selection(dataset, key):
+        result = getitem(dataset, key)
+        if (
+            dataset.name in ("/PartType0/Coordinates", "/PartType0/Masses")
+            and result.size
+        ):
+            reads.setdefault(dataset.name, []).append(result.shape[0])
+        return result
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", record_selection)
+    for name, unit in [
+        ("Coordinates", ds.ureg.code_length),
+        ("Masses", ds.ureg.code_mass),
+    ]:
+        field = ds.data["PartType0"][name][5:6]
+        np.testing.assert_array_equal(field.magnitude.compute(), gas[name][5:6])
+        assert field.units == unit
+        assert field.dtype == gas[name].dtype
+        assert reads[f"/PartType0/{name}"] == [1]
 
 
 @pytest.mark.integration

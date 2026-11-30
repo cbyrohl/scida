@@ -1,4 +1,6 @@
 import dask.array as da
+import numpy as np
+import pint
 import pytest
 
 from scida.fields import DerivedFieldRecipe, FieldContainer, FieldRecipe, FieldType
@@ -46,6 +48,25 @@ class TestDerivedFieldRecipe:
 
 @pytest.mark.unit
 class TestRegisterField:
+    @pytest.mark.parametrize("scale", [1.0, 2, np.float64(1)])
+    def test_unit_scale_and_dtype(self, scale):
+        ureg = pint.UnitRegistry()
+        fc = FieldContainer(withunits=True, ureg=ureg)
+        raw = da.arange(4, chunks=2, dtype="int16")
+        unit = ureg.Quantity(scale, "m")
+
+        @fc.register_field(units=unit)
+        def length(container):
+            return raw
+
+        expected = raw * unit
+        field = fc["length"]
+        assert field.units == expected.units
+        assert field.dtype == expected.dtype
+        np.testing.assert_array_equal(
+            field.magnitude.compute(), expected.magnitude.compute()
+        )
+
     def test_register_to_self(self):
         fc = FieldContainer()
         fc["x"] = da.arange(10)
