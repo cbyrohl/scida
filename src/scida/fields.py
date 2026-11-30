@@ -750,14 +750,13 @@ class FieldContainer(MutableMapping):
         return field
 
     def __delitem__(self, key):
-        if key in self._fieldrecipes:
-            del self._fieldrecipes[key]
         if key in self._containers:
             del self._containers[key]
         elif key in self._fields:
             del self._fields[key]
-        else:
+        elif key not in self._fieldrecipes:
             raise KeyError("Unknown key '%s'" % key)
+        self._fieldrecipes.pop(key, None)
 
     def __len__(self):
         return len(self.keys())
