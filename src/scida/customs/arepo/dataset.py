@@ -916,8 +916,8 @@ class GroupAwareOperation:
         """
         Sum the values for each group member.
 
-        Direct sums of one scalar field use a segmented reduction. Floating-point
-        results can round differently from applying ``numpy.sum`` to each halo.
+        Direct sums of a scalar integer or boolean field can use a segmented
+        reduction. Floating-point and complex fields use ``numpy.sum`` per halo.
         """
         if field is not None:
             if self.inputfields is not None:
@@ -1101,6 +1101,16 @@ def _can_cast_group_result(value, dtype):
     if integer_range.max > limit and np.any(value > limit):
         return False
     return integer_range.min >= -limit or np.all(value >= -limit)
+
+
+def _supports_batched_sum(field):
+    magnitude = getattr(field, "magnitude", field)
+    return (
+        field.ndim == 1
+        and field.dtype.kind in "biu"
+        and type(getattr(magnitude, "_meta", None)) is np.ndarray
+        and (not isinstance(field, pint.Quantity) or field._is_multiplicative)
+    )
 
 
 def _sum_group_block(values, offsets, lengths, dtype, fill_value):
@@ -1589,7 +1599,7 @@ def map_group_operation(
 
     fast_sum = (
         len(fields) == 1
-        and fields[0].ndim == 1
+        and _supports_batched_sum(fields[0])
         and (func is np.sum or (isinstance(func, ChainOps) and func.funcs == (np.sum,)))
     )
     if fast_sum:
@@ -1665,13 +1675,21 @@ def map_group_operation(
     entry_nbytes_out = dtype.itemsize * np.prod(shape)
 
     if idxlist is not None:
-        particle_slices = _selected_particle_slices(offsets, lengths)
-        offsets = np.concatenate(([0], lengths.cumsum(dtype=np.intp)))
+        if chunksize_bytes is None:
+            chunksize_bytes = 16 * parse_size(dask.config.get("array.chunk-size"))
+        max_span = (chunksize_bytes - entry_nbytes_out) // max(entry_nbytes_in, 1)
+        particle_slices, offsets = _selected_particle_layout(
+            offsets, lengths, fields, max_span
+        )
+        # Particles between selected groups that are read anyway count towards the
+        # memory budget of the group they follow.
+        layout_lengths = np.diff(offsets)
     else:
         offsets = np.concatenate((offsets, [offsets[-1] + lengths[-1]]))
         particle_slices = [slice(offsets[0], offsets[-1])]
+        layout_lengths = lengths
     list_chunkedges = map_group_operation_get_chunkedges(
-        lengths,
+        layout_lengths,
         entry_nbytes_in,
         entry_nbytes_out,
         cpucost_halo=cpucost_halo,
@@ -1754,13 +1772,51 @@ def map_group_operation(
     return calc if units is None else calc * units
 
 
-def _selected_particle_slices(offsets, lengths):
-    """Coalesce adjacent selected particle ranges while leaving gaps unread."""
-    nonempty = lengths > 0
-    starts = offsets[nonempty]
-    if not starts.size:
-        return [slice(0, 0)]
-    stops = starts + lengths[nonempty]
-    first = np.concatenate(([True], starts[1:] != stops[:-1]))
-    last = np.concatenate((first[1:], [True]))
-    return [slice(start, stop) for start, stop in zip(starts[first], stops[last])]
+def _selected_particle_layout(offsets, lengths, fields, max_span):
+    """
+    Plan which particle ranges to read for a selection of groups.
+
+    Selected ranges are merged unless the gap between them spans a complete input
+    chunk, so skipping it saves reads, or unless a group and the gap after it
+    would exceed ``max_span`` particles, the memory budget of one group.
+    Merging otherwise keeps the number of slices, and thus the task graph,
+    small for many scattered groups.
+
+    Returns
+    -------
+    tuple[list[slice], np.ndarray]
+        The particle slices to concatenate and, for each group plus one end
+        marker, its start in the concatenated selection.
+    """
+    n_groups = len(lengths)
+    nonempty = np.flatnonzero(lengths)
+    if not nonempty.size:
+        return [slice(0, 0)], np.zeros(n_groups + 1, dtype=np.intp)
+    starts = offsets[nonempty].astype(np.intp)
+    stops = starts + lengths[nonempty].astype(np.intp)
+
+    bounds = np.unique(
+        np.concatenate(
+            [np.cumsum((0, *field.chunks[0]), dtype=np.intp) for field in fields]
+        )
+    )
+    # First chunk boundary at or after the end of each range but the last.
+    first_bound = np.searchsorted(bounds, stops[:-1])
+    next_bound = np.minimum(first_bound + 1, len(bounds) - 1)
+    skips_chunk = (first_bound + 1 < len(bounds)) & (bounds[next_bound] <= starts[1:])
+    too_long = starts[1:] - starts[:-1] > max_span
+    new_segment = np.concatenate(([True], skips_chunk | too_long))
+
+    segment = np.cumsum(new_segment) - 1
+    segment_starts = starts[new_segment]
+    segment_stops = stops[np.concatenate((new_segment[1:], [True]))]
+    segment_bases = np.concatenate(
+        ([0], np.cumsum(segment_stops - segment_starts, dtype=np.intp))
+    )
+    positions = starts - segment_starts[segment] + segment_bases[segment]
+
+    # Empty groups start where the next nonempty group does.
+    following = np.searchsorted(nonempty, np.arange(n_groups + 1))
+    group_offsets = np.append(positions, segment_bases[-1])[following]
+    slices = [slice(a, b) for a, b in zip(segment_starts, segment_stops)]
+    return slices, group_offsets
