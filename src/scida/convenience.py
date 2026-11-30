@@ -8,10 +8,13 @@ import pathlib
 import shutil
 import sys
 import tarfile
+import tempfile
 import time
 from typing import TYPE_CHECKING, Any
 
 import requests
+from filelock import FileLock
+from tqdm import tqdm
 
 from scida.series import DatasetSeries
 
@@ -31,87 +34,78 @@ from scida.registries import dataseries_type_registry, dataset_type_registry
 log = logging.getLogger(__name__)
 
 
-def _download(
-    url: str, path: pathlib.Path, progressbar: bool = True, overwrite: bool = False
-):
-    """
-    Download a file from a given url.
+def _stream_download(url: str, path: pathlib.Path, progressbar: bool) -> None:
+    with requests.get(url, stream=True) as response:
+        response.raise_for_status()
+        length = response.headers.get("content-length", "")
+        # iter_content yields decoded bytes, while Content-Length is on the wire.
+        encoding = response.headers.get("content-encoding", "identity").lower()
+        total = int(length) if length.isdecimal() and encoding == "identity" else None
+        with path.open("wb") as output, tqdm(
+            total=total,
+            desc="Downloaded",
+            unit="B",
+            unit_scale=True,
+            disable=not progressbar,
+            file=sys.stdout,
+        ) as progress:
+            for chunk in response.iter_content(chunk_size=2**22):
+                output.write(chunk)
+                progress.update(len(chunk))
+            if total is not None and output.tell() != total:
+                raise requests.exceptions.ChunkedEncodingError(
+                    f"Expected {total} bytes, received {output.tell()}."
+                )
 
-    Parameters
-    ----------
-    url: str
-        The url to download from.
-    path: pathlib.Path
-        The path to download to.
-    progressbar: bool
-        Whether to show a progress bar.
-    overwrite: bool
-        Whether to overwrite an existing file.
-    """
+
+def _download(
+    url: str,
+    path: pathlib.Path,
+    progressbar: bool = True,
+    overwrite: bool = False,
+    *,
+    staging_dir: pathlib.Path | None = None,
+) -> None:
+    """Stream to a temporary file on the destination filesystem before publishing."""
     if path.exists() and not overwrite:
         raise ValueError("Target path '%s' already exists." % path)
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            with requests.get(url, stream=True) as r:
-                r.raise_for_status()
-                totlength = int(r.headers.get("content-length", 0))
-                lread = 0
-                t1 = time.time()
-                with open(path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=2**22):  # chunks of 4MB
-                        t2 = time.time()
-                        f.write(chunk)
-                        lread += len(chunk)
-                        if progressbar:
-                            rate = (lread / 2**20) / (t2 - t1)
-                            sys.stdout.write(
-                                "\rDownloaded %.2f/%.2f Megabytes"
-                                " (%.2f%%, %.2f MB/s)"
-                                % (
-                                    lread / 2**20,
-                                    totlength / 2**20,
-                                    100.0 * lread / totlength,
-                                    rate,
-                                )
-                            )
-                            sys.stdout.flush()
-                sys.stdout.write("\n")
-                return
-        except requests.exceptions.HTTPError as e:
-            if e.response is not None and e.response.status_code >= 500:
-                if attempt < max_retries - 1:
-                    delay = 2 ** (attempt + 1)
-                    log.warning(
-                        "Download failed (HTTP %s), retrying in %ds "
-                        "(attempt %d/%d)...",
-                        e.response.status_code,
-                        delay,
-                        attempt + 1,
-                        max_retries,
-                    )
-                    # Clean up partial download
-                    if path.exists():
-                        path.unlink()
-                    time.sleep(delay)
-                    continue
-            raise
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            if attempt < max_retries - 1:
-                delay = 2 ** (attempt + 1)
+
+    with tempfile.TemporaryDirectory(
+        dir=staging_dir or path.parent, prefix=".scida-download-"
+    ) as tmp:
+        staged = pathlib.Path(tmp) / "payload"
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                _stream_download(url, staged, progressbar)
+                break
+            except (
+                requests.exceptions.HTTPError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+            ) as error:
+                if attempt == max_attempts:
+                    raise
+                reason = type(error).__name__
+                if isinstance(error, requests.exceptions.HTTPError):
+                    if error.response is None or error.response.status_code < 500:
+                        raise
+                    reason = f"HTTP {error.response.status_code}"
+                delay = 2**attempt
                 log.warning(
-                    "Download failed (%s), retrying in %ds " "(attempt %d/%d)...",
-                    type(e).__name__,
+                    "Download failed (%s), retrying in %ds (attempt %d/%d)...",
+                    reason,
                     delay,
-                    attempt + 1,
-                    max_retries,
+                    attempt,
+                    max_attempts,
                 )
-                # Clean up partial download
-                if path.exists():
-                    path.unlink()
                 time.sleep(delay)
-                continue
-            raise
+
+        if overwrite:
+            staged.replace(path)
+        else:
+            os.link(staged, path)
 
 
 def download_and_extract(
@@ -151,6 +145,56 @@ def download_and_extract(
     tar.close()
     os.remove(path)
     return os.path.join(path.parents[0], foldername)
+
+
+def _archive_contents(directory: pathlib.Path) -> pathlib.Path | None:
+    """Locate the dataset in a completed new or legacy extraction."""
+    try:
+        entries = list(directory.iterdir())
+    except FileNotFoundError:
+        return None
+    if not entries or directory / "archive.tar.gz" in entries:
+        return None
+    return entries[0] if len(entries) == 1 else directory
+
+
+def _cached_archive(url: str, directory: pathlib.Path, overwrite: bool) -> pathlib.Path:
+    if not overwrite:
+        cached = _archive_contents(directory)
+        if cached is not None:
+            return cached
+
+    # Serialize archive writers. Readers can keep using the old extraction during transfer.
+    previous = directory.with_name(f".{directory.name}.previous")
+    with FileLock(directory.with_name(f".{directory.name}.lock")):
+        if previous.exists():
+            if directory.exists():
+                shutil.rmtree(previous)
+            else:
+                previous.rename(directory)
+        if not overwrite:
+            cached = _archive_contents(directory)
+            if cached is not None:
+                return cached
+
+        with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
+            staged = pathlib.Path(tmp) / "extracted"
+            staged.mkdir()
+            download_and_extract(url, staged / "archive.tar.gz", overwrite=True)
+            contents = _archive_contents(staged)
+            if contents is None:
+                raise ValueError(f"Archive contains no dataset: {url}")
+            if directory.exists():
+                directory.rename(previous)
+            try:
+                staged.rename(directory)
+            except BaseException:
+                if previous.exists():
+                    previous.rename(directory)
+                raise
+            if previous.exists():
+                shutil.rmtree(previous)
+            return directory / contents.relative_to(staged)
 
 
 def get_testdata(name: str) -> str:
@@ -219,39 +263,16 @@ def find_path(path, overwrite=False) -> str:
             # determine filename and whether this is an archive
             url_basename = os.path.basename(path.split("?")[0].rstrip("/"))
             is_archive = url_basename.endswith((".tar.gz", ".tgz"))
-            filename = "archive.tar.gz" if is_archive else (url_basename or "download")
-            if not savepath.exists():
-                os.makedirs(savepath, exist_ok=True)
-            elif overwrite:
-                # delete all files in folder
-                for f in os.listdir(savepath):
-                    fp = os.path.join(savepath, f)
-                    if os.path.isfile(fp):
-                        os.unlink(fp)
-                    else:
-                        shutil.rmtree(fp)
-            foldercontent = [f for f in savepath.glob("*")]
-            if len(foldercontent) == 0:
-                filepath = savepath / filename
-                if is_archive:
-                    extractpath = download_and_extract(
-                        path, filepath, progressbar=True, overwrite=overwrite
-                    )
-                else:
-                    _download(path, filepath, progressbar=True, overwrite=overwrite)
-                    extractpath = savepath
+            if is_archive:
+                path = _cached_archive(path, savepath, overwrite)
             else:
-                extractpath = savepath
-            extractpath = pathlib.Path(extractpath)
-
-            # count folders in savepath
-            nfolders = len([f for f in extractpath.glob("*") if f.is_dir()])
-            nobjects = len([f for f in extractpath.glob("*") if f.is_dir()])
-            if nobjects == 1 and nfolders == 1:
-                extractpath = (
-                    extractpath / [f for f in extractpath.glob("*") if f.is_dir()][0]
-                )
-            path = extractpath
+                savepath.mkdir(exist_ok=True)
+                filepath = savepath / (url_basename or "download")
+                if overwrite or not filepath.is_file():
+                    _download(
+                        path, filepath, overwrite=True, staging_dir=savepath.parent
+                    )
+                path = savepath
         elif databackend == "testdata":
             path = get_testdata(dataname)
         else:
