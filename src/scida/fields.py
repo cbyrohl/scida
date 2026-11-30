@@ -7,6 +7,7 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import MutableMapping
+from dataclasses import dataclass
 from enum import Enum
 from numbers import Real
 
@@ -96,6 +97,18 @@ class DerivedFieldRecipe(FieldRecipe):
         )
 
 
+@dataclass(frozen=True)
+class _FieldSelection:
+    """A particle selection shared by the deferred fields of one container."""
+
+    source: FieldContainer
+    rows: slice | None
+
+    def resolve(self, key):
+        field = self.source[key]
+        return field if self.rows is None else field[self.rows]
+
+
 class FieldContainer(MutableMapping):
     """A mutable collection of fields. Attempt to construct from derived fields recipes
     if needed."""
@@ -136,7 +149,7 @@ class FieldContainer(MutableMapping):
             fieldrecipes_kwargs = {}
         self.aliases = aliases
         self.name = name
-        self._fields: dict[str, da.Array] = {}
+        self._fields: dict[str, da.Array | _FieldSelection] = {}
         self._fields.update(*args, **kwargs)
         self._fieldrecipes: dict[str, FieldRecipe] = {}
         self._fieldlength = None
@@ -201,6 +214,21 @@ class FieldContainer(MutableMapping):
         for k, cntr in self._containers.items():
             res[k] = cntr.copy_skeleton()
         return res
+
+    def select_rows(self, rows: slice | None) -> FieldContainer:
+        """Defer source field lookup and row slicing until a field is requested."""
+        selected = FieldContainer()
+        selection = _FieldSelection(self, rows)
+        selected._fields.update(dict.fromkeys(self.keys(withgroups=False), selection))
+        selected._containers.update(self._containers)
+        return selected
+
+    def _get_field(self, key):
+        field = self._fields[key]
+        if isinstance(field, _FieldSelection):
+            field = field.resolve(key)
+            self._fields[key] = field
+        return field
 
     def info(self, level=0, name: str | None = None) -> str:
         """
@@ -296,9 +324,7 @@ class FieldContainer(MutableMapping):
         """
         if self._fieldlength is not None:
             return self._fieldlength
-        fvals = self._fields.values()
-        itr = iter(fvals)
-        if len(fvals) == 0:
+        if not self._fields:
             # can we infer from recipes?
             if len(self._fieldrecipes) > 0:
                 # get first recipe
@@ -307,8 +333,8 @@ class FieldContainer(MutableMapping):
             else:
                 return None
         else:
-            first = next(itr)
-        if all(first.shape[0] == v.shape[0] for v in self._fields.values()):
+            first = self._get_field(next(iter(self._fields)))
+        if all(first.shape[0] == self._get_field(k).shape[0] for k in self._fields):
             self._fieldlength = first.shape[0]
             return self._fieldlength
         else:
@@ -684,7 +710,7 @@ class FieldContainer(MutableMapping):
         if key in self._containers:
             return self._containers[key]
         if key in self._fields and not force_derived:
-            return self._fields[key]
+            return self._get_field(key)
         else:
             if key in self._fieldrecipes:
                 if not evaluate_recipe:

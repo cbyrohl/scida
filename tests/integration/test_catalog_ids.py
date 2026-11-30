@@ -456,3 +456,32 @@ def test_catalog_lookup_preserves_parent_path(tmp_path, entry):
         np.testing.assert_array_equal(
             ds.data["PartType0"]["GroupID"].compute(), expected
         )
+
+
+@pytest.mark.integration
+def test_halo_field_recipes_are_deferred(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+    particles = snap.data["PartType0"]
+    calls = []
+
+    @particles.register_field(name="CenteredID")
+    def centered_id(container):
+        calls.append(container)
+        ids = container["ParticleIDs"]
+        return ids - ids.mean()
+
+    first = snap.return_data(haloID=0)["PartType0"]
+    second = snap.return_data(haloID=1)["PartType0"]
+    assert "CenteredID" in first.keys(withrecipes=False)
+    del first["Velocities"]
+    assert "Velocities" in second.keys()
+    np.testing.assert_array_equal(second["ParticleIDs"].compute(), np.arange(40, 70))
+    assert not calls
+
+    result = second["CenteredID"]
+    assert second["CenteredID"] is result
+    np.testing.assert_array_equal(result.compute(), np.arange(40, 70) - 49.5)
+    np.testing.assert_array_equal(first["CenteredID"].compute(), np.arange(40) - 49.5)
+    assert len(calls) == 1
+    assert calls[0] is particles
