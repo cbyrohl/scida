@@ -2,7 +2,7 @@ import dask.array as da
 import numpy as np
 import pytest
 
-from scida.fields import FieldContainer, FieldRecipe, FieldType, walk_container
+from scida.fields import FieldContainer
 
 
 @pytest.mark.unit
@@ -45,6 +45,25 @@ class TestFieldContainerBasics:
         assert "field1" in fc.keys()
         del fc["field1"]
         assert "field1" not in fc.keys()
+
+    @pytest.mark.parametrize("materialized", [False, True], ids=["lazy", "cached"])
+    def test_delitem_recipe(self, materialized):
+        fc = FieldContainer()
+        calls = []
+
+        @fc.register_field()
+        def mass(container):
+            calls.append("mass")
+            return da.from_array(np.arange(3))
+
+        if materialized:
+            np.testing.assert_array_equal(fc["mass"].compute(), np.arange(3))
+        del fc["mass"]
+
+        assert calls == (["mass"] if materialized else [])
+        assert "mass" not in fc.keys()
+        with pytest.raises(KeyError):
+            fc["mass"]
 
     def test_delitem_unknown_raises(self):
         fc = FieldContainer()
