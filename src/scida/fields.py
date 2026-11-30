@@ -267,36 +267,78 @@ class FieldContainer(MutableMapping):
 
     def merge(self, collection: FieldContainer, overwrite: bool = True):
         """
-        Merge another FieldContainer into this one.
+        Merge fields, recipes and nested groups into this container.
+
+        Groups present on both sides are merged recursively. New groups get
+        independent container mappings. Field values and recipes are shared
+        without evaluation. Existing groups keep their recipe settings and
+        aliases, except when an incoming entry overwrites an alias by name.
 
         Parameters
         ----------
         collection: FieldContainer
             Container to merge.
         overwrite: bool
-            Overwrite existing fields if true.
+            Use the incoming entry on a name collision. If false, keep the
+            existing entry. An evaluated field and its recipe count as one entry.
 
-        Returns
-        -------
-
+        Raises
+        ------
+        ValueError
+            If the receiver is a descendant of the source.
         """
         if not isinstance(collection, FieldContainer):
             raise TypeError("Can only merge FieldContainers.")
-        # TODO: support nested containers
-        for k in collection._containers:
-            if k not in self._containers:
+        if self is collection:
+            return
+        # add_container(deep=False) allows the two trees to share subgroups.
+        source_nodes = set()
+        pending = [collection]
+        while pending:
+            node = pending.pop()
+            if id(node) not in source_nodes:
+                source_nodes.add(id(node))
+                pending.extend(node._containers.values())
+        if id(self) in source_nodes:
+            raise ValueError("Cannot merge a container into its own descendant.")
+        self._merge(collection, overwrite, source_nodes)
+
+    def _merge(
+        self, collection: FieldContainer, overwrite: bool, source_nodes: set[int]
+    ):
+        """Merge into receiver-owned nodes, detaching shared groups before edits."""
+        existing = set(self.keys(withinternal=True)) | self.aliases.keys()
+        for name in collection.keys(withinternal=True):
+            group = collection._containers.get(name)
+            if (
+                group is not None
+                and name in self._containers
+                and name not in self.aliases
+            ):
+                target = self._containers[name]
+                if target is group:
+                    continue
+                if id(target) in source_nodes:
+                    self.add_container(target, deep=True, name=name)
+                self._containers[name]._merge(group, overwrite, source_nodes)
                 continue
-            if overwrite:
-                c1 = self._containers[k]
-                c2 = collection._containers[k]
+            if not overwrite and name in existing:
+                continue
+
+            if name in self.aliases:
+                self.aliases = self.aliases.copy()
+                del self.aliases[name]
+            self._containers.pop(name, None)
+            self._fields.pop(name, None)
+            self._fieldrecipes.pop(name, None)
+            if group is not None:
+                self.add_container(group, deep=True, name=name)
             else:
-                c1 = collection._containers[k]
-                c2 = self._containers[k]
-            c1._fields.update(**c2._fields)
-            c1._fieldrecipes.update(**c2._fieldrecipes)
-        # now do the fields in the root container
-        self._fields.update(**collection._fields)
-        self._fieldrecipes.update(**collection._fieldrecipes)
+                if name in collection._fields:
+                    self._fields[name] = collection._fields[name]
+                if name in collection._fieldrecipes:
+                    self._fieldrecipes[name] = collection._fieldrecipes[name]
+        self._fieldlength = None
 
     @property
     def fieldcount(self):
@@ -656,7 +698,9 @@ class FieldContainer(MutableMapping):
             # now we do a shallow or deep copy
             name = kwargs.pop("name", key.name)
             if deep:
-                self._containers[name] = key.copy()
+                child = key.copy()
+                child.parent = self
+                self._containers[name] = child
             else:
                 self._containers[name] = key
         else:
@@ -664,13 +708,14 @@ class FieldContainer(MutableMapping):
 
     def copy(self):
         """
-        Perform a deep (?) copy of the FieldContainer.
+        Copy the container tree, sharing field values and recipe definitions.
 
         Returns
         -------
         FieldContainer
         """
         instance = self.__class__()
+        instance.name = self.name
         instance._fields = self._fields.copy()
         instance._fieldrecipes = self._fieldrecipes.copy()
         instance.aliases = self.aliases.copy()
@@ -680,7 +725,7 @@ class FieldContainer(MutableMapping):
         instance.internals = self.internals.copy()
         instance.parent = self.parent
         for k, v in self._containers.items():
-            instance.add_container(v.copy(), deep=True, name=k)
+            instance.add_container(v, deep=True, name=k)
 
         return instance
 
