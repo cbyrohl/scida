@@ -5,7 +5,8 @@ Helper functions for hdf5 and zarr file processing.
 from __future__ import annotations
 
 import logging
-from collections import OrderedDict
+import posixpath
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
@@ -186,7 +187,8 @@ def create_mergedhdf5file(
     nonvirtual_datasets: list
         list of datasets to copy (not virtual) for more fine-grained control
     groupwise_shape: bool
-        whether to require shapes to be the same within a group
+        Require fields with the same immediate parent group to have matching
+        row counts in each shard.
 
     Returns
     -------
@@ -221,19 +223,14 @@ def create_mergedhdf5file(
 
     # get shapes of the respective chunks
     chunks = {}
-    for field in sorted(shapes.keys()):
+    fields_by_group: dict[str, list[str]] = defaultdict(list)
+    for field in sorted(shapes):
         chunks[field] = [[k, shapes[field][k][0]] for k in shapes[field]]
+        fields_by_group[posixpath.dirname(field)].append(field)
     groupchunks = {}
 
     # assert that all datasets in a given group have the same chunks.
-    for group in sorted(groups):
-        if group == "/":
-            group = ""  # this is needed to have consistent levels for 0th level
-        groupfields = [f for f in shapes.keys() if f.startswith(group)]
-        groupfields = [f for f in groupfields if f.count("/") - 1 == group.count("/")]
-        groupfields = sorted(groupfields)
-        if len(groupfields) == 0:
-            continue
+    for groupfields in fields_by_group.values():
         arr0 = chunks[groupfields[0]]
         for field in groupfields[1:]:
             arr = np.array(chunks[field])
@@ -249,16 +246,10 @@ def create_mergedhdf5file(
     with h5py.File(fn, "w", libver="latest") as hf:
         # create groups
         for group in sorted(groups):
-            if group == "/":
-                group = ""
-            else:
+            if group != "/":
                 hf.create_group(group)
-            groupfields = [
-                field
-                for field in shapes.keys()
-                if field.startswith(group) and field.count("/") - 1 == group.count("/")
-            ]
-            if len(groupfields) == 0:
+            groupfields = fields_by_group[group]
+            if not groupfields:
                 continue
 
             # create virtual datasets as requested
@@ -268,15 +259,7 @@ def create_mergedhdf5file(
                     virtual_concat(field, hf, chunks, shapes, dtypes, files)
 
             # remaining datasets are created non-virtual
-            groupfields_nonvirtual = list(groupfields)
-            # remove fields already present in hf from fields we copy in the following
-            for field in groupfields:
-                if len(group) > 0:
-                    grp = hf[group]
-                else:
-                    grp = hf
-                if field in grp:
-                    groupfields_nonvirtual.remove(field)
+            groupfields_nonvirtual = [field for field in groupfields if field not in hf]
             for field in groupfields_nonvirtual:
                 totentries = np.array([k[1] for k in chunks[field]]).sum()
                 extrashapes = shapes[field][next(iter(shapes[field]))][1:]
