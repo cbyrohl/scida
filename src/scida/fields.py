@@ -482,13 +482,31 @@ class FieldContainer(MutableMapping):
         Parameters
         ----------
         fields: list[str] | None
-            List of fields to include. If None, include all.
+            List of fields to include. If None, include all. Selecting a vector
+            expands its components into numbered columns such as `Position0`.
+            An exact field name takes precedence over a component selector.
 
         Returns
         -------
         dd.DataFrame
+
+        Raises
+        ------
+        ValueError
+            If different fields or vector components produce the same column name.
         """
-        dss = {}
+        columns = {}
+
+        def add_column(name, source, values):
+            if name in columns:
+                previous, _ = columns[name]
+                if previous != source:
+                    raise ValueError(
+                        f"DataFrame column {name!r} is produced by both "
+                        f"{previous} and {source}."
+                    )
+            columns[name] = (source, values)
+
         if fields is None:
             fields = self.keys()
         for k in fields:
@@ -514,13 +532,13 @@ class FieldContainer(MutableMapping):
                     )
 
             if v.ndim > 1:
-                for i in range(v.shape[1]):
-                    if idim is None or idim == i:
-                        dss[k + str(i)] = v[:, i]
+                components = range(v.shape[1]) if idim is None else (idim,)
+                for i in components:
+                    add_column(f"{k}{i}", f"component {i} of field {k!r}", v[:, i])
             else:
-                dss[k] = v
+                add_column(k, f"field {k!r}", v)
         dfs = []
-        for k, v in dss.items():
+        for k, (_, v) in columns.items():
             if isinstance(v, pint.Quantity):
                 # pint quantities not supported yet in dd, so remove for now
                 v = v.magnitude
