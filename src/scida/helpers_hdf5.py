@@ -106,7 +106,7 @@ def walk_zarrfile(fn, tree, get_attrs=True):
     tree: dict
         filled dictionary
     """
-    with zarr.open(fn) as z:
+    with zarr.open_group(fn, mode="r") as z:
         walk_group(z, tree, get_attrs=get_attrs)
     return tree
 

@@ -5,22 +5,35 @@ Basic IO functionality for scida.
 from __future__ import annotations
 
 import abc
+import hashlib
+import importlib.util
+import json
 import logging
 import os
 import pathlib
+import re
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from os.path import join
 from typing import Any
 
 import dask.array as da
+import fsspec
 import h5py
 import numpy as np
 import zarr
+from dask.base import tokenize
 
 from scida.config import get_config
 from scida.fields import FieldContainer, walk_container
-from scida.helpers_hdf5 import create_mergedhdf5file, walk_hdf5file, walk_zarrfile
+from scida.helpers_hdf5 import (
+    create_mergedhdf5file,
+    walk_group,
+    walk_hdf5file,
+    walk_zarrfile,
+)
 from scida.io.fits import fitsrecords_to_daskarrays
 from scida.misc import get_container_from_path, return_hdf5cachepath
 
@@ -269,7 +282,7 @@ class ZarrLoader(Loader):
     Zarr file loader.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, store=None, manifest_digest=None):
         """
         Initialize loader by passing target path.
         Parameters
@@ -278,7 +291,9 @@ class ZarrLoader(Loader):
             path to resource
         """
         super().__init__(path)
-        self.location = ""
+        self.location = path
+        self.store = path if store is None else store
+        self.manifest_digest = manifest_digest
 
     def load(
         self,
@@ -312,17 +327,18 @@ class ZarrLoader(Loader):
         tuple
             Tuple of data and metadata.
         """
-        self.location = self.path
-        tree: dict[str, Any] = {}
-        walk_zarrfile(self.location, tree=tree)
-        self.file = zarr.open(self.location)
+        self.file = zarr.open_group(self.store, mode="r")
+        filetype = "zarr"
+        if self.manifest_digest is not None:
+            token = (self.manifest_digest, token)
+            filetype = "zarr_reference"
         kwargs.pop("nonvirtual_datasets", None)
         data, metadata = load_datadict_old(
             self.path,
             self.file,
             token=token,
             chunksize=chunksize,
-            filetype="zarr",
+            filetype=filetype,
             **kwargs,
         )
         return data, metadata
@@ -340,9 +356,11 @@ class ZarrLoader(Loader):
             Dictionary of attributes.
 
         """
-        tree: dict[str, Any] = {}
-        walk_zarrfile(self.path, tree)
-        return tree["attrs"]
+        return self.load_metadata_all(**kwargs)["attrs"]
+
+    def load_metadata_all(self, **kwargs):
+        """Read group paths, array descriptors, and attributes from the store."""
+        return walk_zarrfile(self.store, {})
 
 
 class ChunkedHDF5Loader(Loader):
@@ -648,8 +666,8 @@ def load_datadict_old(
     tree: dict[str, Any] = {}
     if filetype == "hdf5":
         walk_hdf5file(location, tree)
-    elif filetype == "zarr":
-        walk_zarrfile(location, tree)
+    elif filetype in {"zarr", "zarr_reference"}:
+        walk_group(file, tree, get_attrs=True)
     else:
         raise ValueError("Unknown filetype ''" % filetype)
 
@@ -699,7 +717,12 @@ def load_datadict_old(
         group = splt[1]
         fieldname = splt[-1]
         name = "Dataset" + str(token) + dataset[0].replace("/", "_")
-        if "__dask_tokenize__" in file:  # check if the file contains the dask name.
+        if filetype == "zarr_reference":
+            # Different manifests can expose the same stored field under different references.
+            name = "Dataset-" + tokenize(
+                os.path.abspath(location), dataset[0], token, chunksize
+            )
+        elif "__dask_tokenize__" in file:  # check if the file contains the dask name.
             name = file["__dask_tokenize__"].attrs.get(dataset[0].strip("/"), name)
 
         # we do not support HDF5 vlen dtype
@@ -754,6 +777,95 @@ def load_datadict_old(
     return data, metadata
 
 
+_reference_loaders: ContextVar[dict | None] = ContextVar(
+    "scida_reference_loaders", default=None
+)
+
+
+@contextmanager
+def reuse_reference_manifests():
+    """
+    Share each parsed reference manifest within one ``load()`` call.
+
+    Type detection probes and the final reader all call ``determine_loader``.
+    Inside this context, a manifest path is parsed once and the resulting
+    loader is reused. The cache is discarded on exit.
+
+    Yields
+    ------
+    None
+    """
+    loaders: dict = {}
+    previous = _reference_loaders.set(loaders)
+    try:
+        yield
+    finally:
+        _reference_loaders.reset(previous)
+        loaders.clear()
+
+
+def _require_http_support(target):
+    """Fail early when an HTTP reference target cannot be read."""
+    if importlib.util.find_spec("aiohttp") is None:
+        raise ImportError(
+            f"Reading the reference target '{target}' requires fsspec's HTTP support. "
+            "Install it with `pip install scida[remote]`."
+        )
+
+
+def _read_reference_manifest(path):
+    """Open a local fsspec reference JSON describing a Zarr v2 group."""
+    with open(path, "rb") as stream:
+        contents = stream.read()
+    try:
+        manifest = json.loads(contents)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    digest = hashlib.sha256(contents).hexdigest()
+    del contents
+    if not isinstance(manifest, dict):
+        return None
+    refs = manifest.get("refs") if "version" in manifest else manifest
+    if not isinstance(refs, dict) or ".zgroup" not in refs:
+        return None
+    templates = {}
+    if "version" in manifest:
+        if manifest["version"] != 1:
+            raise ValueError(f"Unsupported reference manifest version in '{path}'.")
+        templates = manifest.get("templates", {})
+        if (
+            manifest.get("gen")
+            or not isinstance(templates, dict)
+            or any(
+                not isinstance(v, str) or "{{" in v or "{%" in v
+                for v in templates.values()
+            )
+        ):
+            raise ValueError("Only static Zarr reference manifests are supported.")
+    # Expand literal URL substitutions ourselves. Only explicit references reach
+    # fsspec, so opening a dataset never invokes its Jinja template engine.
+    placeholder = re.compile(r"\{\{(\w+)\}\}")
+    for key, ref in refs.items():
+        if isinstance(ref, dict):
+            # Inline JSON metadata; older fsspec versions only accept strings.
+            refs[key] = json.dumps(ref)
+        elif isinstance(ref, list):
+            if len(ref) not in (1, 3) or not isinstance(ref[0], str):
+                raise ValueError("Expected a reference target URL or byte range.")
+            target = ref[0]
+            if "{{" in target:
+                target = placeholder.sub(lambda m: templates.get(m[1], m[0]), target)
+                ref[0] = target
+            if "{{" in target or "{%" in target:
+                raise ValueError("Only static Zarr reference manifests are supported.")
+            if target.startswith(("http://", "https://")):
+                _require_http_support(target)
+    store = fsspec.filesystem("reference", fo={"version": 1, "refs": refs}).get_mapper(
+        ""
+    )
+    return ZarrLoader(path, store=store, manifest_digest=digest)
+
+
 def determine_loader(path, **kwargs):
     """
     Determine loader from path.
@@ -786,6 +898,16 @@ def determine_loader(path, **kwargs):
         loader = HDF5Loader(path)
     elif str(path).endswith(".fits"):
         loader = FITSLoader(path)
+    elif pathlib.Path(path).suffix == ".json":
+        key = os.path.abspath(path)
+        loaders = _reference_loaders.get()
+        if loaders is not None and key in loaders:
+            return loaders[key]
+        loader = _read_reference_manifest(path)
+        if loader is None:
+            raise ValueError(f"'{path}' is not a Zarr group reference manifest.")
+        if loaders is not None:
+            loaders[key] = loader
     else:
         raise ValueError("Unknown filetype of path '%s'" % path)
     return loader

@@ -20,6 +20,14 @@ It uses the [dask](https://dask.org/) library to perform computations, which has
 Here we use the [GAIA data release 3](https://www.cosmos.esa.int/web/gaia/dr3) as an example.
 In particular, we support the [single HDF5 version of DR3](https://www.tng-project.org/data/obs/).
 
+If you have a local Kerchunk reference manifest, pass its `.json` file to
+`load()`, for example `ds = load("gaia_dr3.json")`. The manifest describes a
+Zarr v2 group. Its fields can point to byte ranges in the original HDF5 files,
+which Dask reads on demand. Use absolute paths or URLs for reference targets
+when sharing a manifest. For HTTP or HTTPS targets that serve byte ranges,
+install the optional dependencies with `pip install scida[remote]`. The reader
+accepts explicit references and literal templates.
+
 The dataset is obtained in HDF5 format as used at ITA Heidelberg. We intentionally select a small subset of the data to work with.
 Choosing a subset means that the data size is small and easy to work with. We demonstrate how to work with larger data sets at a later stage.
 

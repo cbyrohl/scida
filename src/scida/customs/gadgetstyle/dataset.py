@@ -112,7 +112,7 @@ class GadgetStyleSnapshot(Dataset):
         path = str(path)
         possibly_valid = CandidateStatus.NO
         iszarr = path.rstrip("/").endswith(".zarr")
-        if path.endswith(".hdf5") or iszarr:
+        if path.endswith((".hdf5", ".json")) or iszarr:
             possibly_valid = CandidateStatus.MAYBE
         if os.path.isdir(path) and not iszarr:
             # Use the reader's filtering, independent of directory order. [AI-Codex]

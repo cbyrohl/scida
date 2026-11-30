@@ -10,5 +10,6 @@ from scida.io._base import (
     load_datadict_old,
     load_metadata,
     load_metadata_all,
+    reuse_reference_manifests,
     walk_hdf5file,
 )

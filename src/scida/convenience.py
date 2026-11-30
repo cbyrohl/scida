@@ -25,7 +25,7 @@ from scida.discovertypes import (
     _determine_type_from_simconfig,
 )
 from scida.interfaces.mixins import UnitMixin
-from scida.io import load_metadata
+from scida.io import load_metadata, reuse_reference_manifests
 from scida.registries import dataseries_type_registry, dataset_type_registry
 
 log = logging.getLogger(__name__)
@@ -279,6 +279,7 @@ def find_path(path, overwrite=False) -> str:
     return path
 
 
+@reuse_reference_manifests()
 def load(
     path: str,
     units: bool | str = True,

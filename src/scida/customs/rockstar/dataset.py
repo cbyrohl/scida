@@ -47,7 +47,7 @@ class RockstarCatalog(CosmologyMixin, Dataset):
         path = str(path)
         possibly_valid = False
         iszarr = path.rstrip("/").endswith(".zarr")
-        if path.endswith(".hdf5") or iszarr:
+        if path.endswith((".hdf5", ".json")) or iszarr:
             possibly_valid = True
 
         if possibly_valid:
