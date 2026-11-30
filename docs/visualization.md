@@ -10,6 +10,7 @@ As we often use large datasets, we need to be careful with the amount of data we
 Generally, we reduce the data by either selecting a subset or reducing it prior to plotting.
 For example, we can select a subset of particles by applying a cut on a given field.
 
+<!-- docs-test: packages matplotlib -->
 ```python title="Selecting a subset of particles"
 from scida import load
 import matplotlib.pyplot as plt
@@ -40,6 +41,7 @@ plt.show()
 
 Instead of subselection, we sometimes want to visualize all of the data. We can do so by first applying reduction operations using dask. A common example would be a 2D histogram.
 
+<!-- docs-test: packages matplotlib -->
 ```python title="2D histograms"
 import dask.array as da
 import numpy as np
@@ -77,11 +79,11 @@ plt.show()
 !!! info
     This example requires the `holoviews`, `datashader` and `bokeh` packages installed.
     Make sure that these [holoviews examples](https://holoviews.org/getting_started/index.html) work before continuing.
-    The conversion from hdf5-backed dask arrays to dataframes seems to be broken with recent dask versions, this example might currently not work.
 
 
 We can do interactive visualization with holoviews. For example, we can create a scatter plot of the particle positions.
 
+<!-- docs-test: packages holoviews datashader bokeh -->
 ```python
 import holoviews as hv
 import holoviews.operation.datashader as hd
@@ -89,15 +91,18 @@ import datashader as dshdr
 from scida import load
 
 ds = load("./snapdir_030")
-ddf = ds.data["PartType0"].get_dataframe(["Coordinates0", "Coordinates1", "Masses"])  # (1)!
+gas = ds.data["PartType0"]
+xy = gas["Coordinates"][:10000, :2].to("kpc").magnitude.compute()  # (1)!
+mass = gas["Masses"][:10000].to("Msun").magnitude.compute()
+points = hv.Points((xy[:, 0], xy[:, 1], mass), kdims=["x", "y"], vdims=["Masses"])
 
 hv.extension("bokeh")
-shaded = hd.datashade(hv.Points(ddf, ["Coordinates0", "Coordinates1"]), cmap="viridis", interpolation="linear",
+shaded = hd.datashade(points, cmap="viridis", interpolation="linear",
                       aggregator=dshdr.sum("Masses"), x_sampling=5, y_sampling=5)
 hd.dynspread(shaded, threshold=0.9, max_px=50).opts(bgcolor="black", xaxis=None, yaxis=None, width=500, height=500)
 ```
 
-1. Visualization operations in holowview primarily run with dataframes, which we thus need to create using this wrapper for given fields.
+1. The example reads at most 10,000 gas cells and shades the projected points by their total mass.
 
 
 ![type:video](./videos/datashader_tng50.webm){: style='width: 100%; height: 400px; align: center;'}

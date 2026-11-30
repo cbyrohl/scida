@@ -18,13 +18,14 @@ It runs within the current Python process and does not impose a memory limit.
 
 ```python
 import scida
-scida.init_resources()  # Local threads, using the detected CPU count
+scida.init_resources(use_distributed=False)  # Local threads, using the detected CPU count
 # Or choose the local thread count:
-# scida.init_resources(n_workers=4)
+# scida.init_resources(use_distributed=False, n_workers=4)
 ```
 
 For worker memory limits, explicitly enable a local distributed cluster:
 
+<!-- docs-test: manual Starts a worker process per available CPU. -->
 ```python
 client = scida.init_resources(use_distributed=True)
 # Or set limits explicitly:
@@ -62,6 +63,7 @@ Work is needed on each chunk, after which the final answer is assembled.
 Importantly, in our case above, even if the `mass` array above does not fit into memory,
 the `mass.sum().compute()` will chunk the operation up in a way that the task can be calculated.
 
+<!-- docs-test: data TNG50-1 -->
 ```pycon
 >>> from scida import load
 >>> sim = load("TNG50-1")
@@ -78,6 +80,7 @@ Before we start, let's enable a progress indicator from dask
 
 Let's benchmark this operation on our local machine.
 
+<!-- docs-test: manual Times a full TNG50-1 snapshot reduction in IPython. -->
 ```pycon
 >>> %time ds.data["PartType0"]["Masses"].sum().compute()
 [########################################] | 100% Completed | 194.28 s
@@ -97,11 +100,12 @@ Here, we use the most straight forward [distributed scheduler](https://docs.dask
 
 If you need fine-grained control beyond what `scida.init_resources()` provides, you can manually configure the Local distributed scheduler:
 
+<!-- docs-test: manual Starts 16 worker processes and a dashboard. -->
 ```pycon
 >>> from dask.distributed import Client, LocalCluster
 >>> cluster = LocalCluster(n_workers=16, threads_per_worker=1,
-                           memory_limit="4GB",
-                           dashboard_address=":8787")
+...                        memory_limit="4GB",
+...                        dashboard_address=":8787")
 >>> client = Client(cluster)
 >>> client
 ```
@@ -114,6 +118,7 @@ One significant advantage is that (even when using only a single node) individua
 
 Note: after creating a `Client()`, all calls to `.compute()` will automatically use this scheduler and its set of workers.
 
+<!-- docs-test: manual Times a full TNG50-1 snapshot reduction on the distributed cluster in IPython. -->
 ```pycon
 >>> %time ds.data["PartType0"]["Masses"].sum().compute()
 CPU times: user 5.11 s, sys: 1.42 s, total: 6.53 s
@@ -138,12 +143,13 @@ check out [Dask-Jobqueue](https://jobqueue.dask.org/en/latest/) to automatically
 Below is an example using the SLURMCluster.
 We configure the job and node resources before submitting the job via the `scale()` method.
 
+<!-- docs-test: manual Submits a SLURM job for the TNG50-1 benchmark. -->
 ``` pycon
 >>> from dask.distributed import Client
 >>> from dask_jobqueue import SLURMCluster
 >>> cluster = SLURMCluster(queue='p.large', cores=72, memory="500 GB",
->>>                        processes=36,
->>>                        scheduler_options={"dashboard_address": ":8811"})
+...                        processes=36,
+...                        scheduler_options={"dashboard_address": ":8811"})
 >>> cluster.scale(jobs=1)  # submit 1 job for 1 node
 >>> client = Client(cluster)
 

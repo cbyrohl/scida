@@ -37,8 +37,6 @@ For this purpose, **field recipes** are available. An example of such recipe is 
 
 
 ``` py
-import numpy as np
-
 from scida import load
 ds = load("./snapdir_030")
 
@@ -66,8 +64,11 @@ Practically working with these fields, there is no difference between derived an
 It can be useful to write (a) dedicated field definition file(s). First, initialize a FieldContainer
 
 ``` py
+import dask.array as da
+import numpy as np
 from scida.fields import FieldContainer
-groupnames = ["PartType0", "Subhalo"]  # (1)!
+
+groupnames = ["PartType0", "PartType4"]  # (1)!
 fielddefs = FieldContainer(containers=groupnames)
 
 @fielddefs.register_field("PartType0") # (2)!
@@ -76,29 +77,20 @@ def Volume(arrs, **kwargs):
 
 @fielddefs.register_field("all") # (3)!
 def GroupDistance3D(arrs, snap=None):
-    """Returns distance to hosting group center. Returns rubbish if not actually associated with a group."""
-    import dask.array as da
-    boxsize = snap.header["BoxSize"]
-    pos_part = arrs["Coordinates"]
+    """Periodic displacement from the host center, or NaN for unbound particles."""
     groupid = arrs["GroupID"]
-    if hasattr(groupid, "magnitude"):
-        groupid = groupid.magnitude
-        boxsize *= snap.ureg("code_length")
-    pos_cat = snap.data["Group"]["GroupPos"][groupid]
-    dist3 = (pos_part-pos_cat)
-    dist3, u = dist3.magnitude, dist3.units
-    dist3 = da.where(dist3>boxsize/2.0, boxsize-dist3, dist3)
-    dist3 = da.where(dist3<=-boxsize/2.0, boxsize+dist3, dist3) # PBC
-    return dist3 * u
+    bound = groupid != snap.misc["unboundID"]
+    # Use a valid catalog index before masking unbound particles below.
+    centers = snap.data["Group"]["GroupPos"][da.where(bound, groupid, 0)]
+    delta = (arrs["Coordinates"] - centers).to("code_length")
+    box = snap.boxsize
+    wrapped = (delta.magnitude + box / 2) % box - box / 2
+    return da.where(bound[:, None], wrapped, np.nan) * delta.units
 
 @fielddefs.register_field("all")
 def GroupDistance(arrs, snap=None):
-    import dask.array as da
     dist3 = arrs["GroupDistance3D"]
-    dist3, u = dist3.magnitude, dist3.units
-    dist = da.sqrt((dist3**2).sum(axis=1))
-    dist = da.where(arrs["GroupID"]==-1, np.nan, dist) # set unbound gas to nan
-    return dist * u
+    return da.sqrt((dist3.magnitude**2).sum(axis=1)) * dist3.units
 ```
 
 1. We define a list of field containers that we want to add particles to.
