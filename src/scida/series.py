@@ -362,7 +362,9 @@ class DatasetSeries(object):
         reltol:
             relative tolerance for metadata comparison
         kwargs:
-            metadata properties to compare for selection
+            Metadata properties to compare for selection. Nonnumeric properties
+            require exact matches. If only exact matches are requested, they
+            must identify a single dataset.
 
         Returns
         -------
@@ -425,14 +427,16 @@ class DatasetSeries(object):
         # find candidate closest to request
         if len(candidates) == 0:
             raise ValueError("No candidate found for given metadata.")
+        if not props_compare:
+            if len(candidates) > 1:
+                raise ValueError("Ambiguous selection request")
+            return self.get_dataset(index=candidates[0])
         idxlist = []
         for k in props_compare:
             idx = np.argmin(np.abs(np.array(candidates_props[k]) - kwargs[k]))
             idxlist.append(idx)
         if len(set(idxlist)) > 1:
             raise ValueError("Ambiguous selection request")
-        elif len(idxlist) == 0:
-            raise ValueError("No candidate found.")
         index = candidates[idxlist[0]]
         # tolerance check
         for k in props_compare:
