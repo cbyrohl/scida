@@ -37,3 +37,87 @@ For example, cosmological simulations usually have information about their redsh
 >>> snp.header["Redshift"]
 2.0020281392528516
 ```
+
+## Following a TNG subhalo through time
+
+These examples use the complete TNG50-4 series, with snapshots numbered 0 through 99,
+the group catalogs, and the TNG release files under `postprocessing/offsets/` and
+`postprocessing/trees/SubLink/`. In this complete series, `series[n]` is snapshot
+`n`. Pass the release snapshot number and the subhalo's row in that snapshot's
+group catalog to `get_sublink_tree`. The result maps field names to NumPy arrays in
+native catalog units. The first row is the selected subhalo. [TNG data specifications](https://www.tng-project.org/data/docs/specifications/)
+
+### Stellar mass along the main progenitor branch
+
+Follow subhalo 0 at snapshot 99 back along its main progenitor branch. Column 4
+of `SubhaloMassType` gives the bound stellar mass in units of
+\(10^{10}\,M_\odot/h\). Use the snapshot redshifts and the simulation cosmology
+to plot this mass against the age of the Universe.
+
+<!-- docs-test: manual Needs the TNG50-4 SubLink trees, snapshots and catalogs, plus matplotlib and illustris_python. -->
+```python
+import matplotlib.pyplot as plt
+import numpy as np
+
+branch = series.get_sublink_tree(
+    99, 0, fields=["SnapNum", "SubfindID", "SubhaloMassType"], main_branch=True
+)
+cosmology = series[99].cosmology
+redshifts = [series.metadata[int(n)]["redshift"] for n in branch["SnapNum"]]
+age = cosmology.age(redshifts).to_value("Gyr")
+stellar_mass = branch["SubhaloMassType"][:, 4] * (1e10 / cosmology.h)
+
+fig, ax = plt.subplots()
+ax.plot(age[::-1], stellar_mass[::-1])
+ax.set(xlabel="Cosmic age [Gyr]", ylabel="Bound stellar mass [solar masses]")
+```
+
+### A measurement from snapshot particles
+
+Measure the mean mass of the gas cells bound to the same galaxy at its three
+latest branch entries. Each progenitor has its own catalog row, given by
+`SubfindID` at its `SnapNum`. The snapshot selector uses that pair to find the
+bound cells.
+
+<!-- docs-test: manual Needs the TNG50-4 SubLink trees, snapshots and catalogs, plus matplotlib and illustris_python. -->
+```python
+mean_cell_mass = []
+for n, subfind_id in zip(branch["SnapNum"][:3], branch["SubfindID"][:3]):
+    snapshot = series[int(n)]
+    bound = snapshot.return_data(subhaloID=int(subfind_id))
+    mass = bound["PartType0"]["Masses"].to("Msun").magnitude
+    mean_cell_mass.append(mass.mean().compute())
+
+fig, ax = plt.subplots()
+ax.plot(age[:3][::-1], mean_cell_mass[::-1], "o-")
+ax.set(xlabel="Cosmic age [Gyr]", ylabel="Mean bound gas cell mass [solar masses]")
+```
+
+### Counting mergers
+
+Load the full progenitor subtree to include secondary branches. For each
+descendant with \(k\) direct progenitors, count \(k-1\) mergers. Omit the
+root row since its own descendant lies outside this subtree.
+
+<!-- docs-test: manual Needs the TNG50-4 SubLink trees, snapshots and catalogs, plus matplotlib and illustris_python. -->
+```python
+tree = series.get_sublink_tree(99, 0, fields="DescendantID")
+_, progenitors = np.unique(tree["DescendantID"][1:], return_counts=True)
+mergers_in_tree = int((progenitors - 1).sum())
+```
+
+For a stellar mass ratio threshold along the main branch, the optional
+`illustris_python` package provides `numMergers`. It uses the peak stellar
+mass along each progenitor's main branch. Supply the full subtree so that
+the secondary progenitors and their mass histories are available. [TNG SubLink analysis routines](https://github.com/illustristng/illustris_python/blob/master/illustris_python/sublink.py)
+
+<!-- docs-test: manual Needs the TNG50-4 SubLink trees, snapshots and catalogs, plus matplotlib and illustris_python. -->
+```python
+from illustris_python.sublink import numMergers
+
+tree = series.get_sublink_tree(
+    99, 0, fields=["SubhaloID", "FirstProgenitorID", "NextProgenitorID",
+                   "MainLeafProgenitorID", "SubhaloMassType"]
+)
+major_mergers_on_main_branch = numMergers(tree, minMassRatio=0.25, massPartType="stars")
+```
