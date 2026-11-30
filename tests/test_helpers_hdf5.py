@@ -9,9 +9,13 @@ import pytest
 from scida.helpers_hdf5 import create_mergedhdf5file
 
 
-def test_create_mergedhdf5file_handles_datasets_missing_from_some_files(tmp_path):
+@pytest.mark.parametrize("virtual", [True, False])
+def test_create_mergedhdf5file_handles_datasets_missing_from_some_files(
+    tmp_path, virtual
+):
     first = tmp_path / "snapshot.0.hdf5"
-    second = tmp_path / "snapshot.1.hdf5"
+    empty = tmp_path / "snapshot.1.hdf5"
+    second = tmp_path / "snapshot.2.hdf5"
     merged = tmp_path / "snapshot.hdf5"
 
     with h5py.File(first, "w") as h5f:
@@ -21,6 +25,9 @@ def test_create_mergedhdf5file_handles_datasets_missing_from_some_files(tmp_path
             data=np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float64),
         )
         parttype0.create_dataset("Masses", data=np.array([10, 20], dtype=np.int64))
+
+    with h5py.File(empty, "w") as h5f:
+        h5f.create_dataset("PartType0/Coordinates", shape=(0, 3), dtype=np.float64)
 
     with h5py.File(second, "w") as h5f:
         parttype0 = h5f.create_group("PartType0")
@@ -36,9 +43,9 @@ def test_create_mergedhdf5file_handles_datasets_missing_from_some_files(tmp_path
 
     create_mergedhdf5file(
         merged,
-        [first, second],
+        [first, empty, second],
         max_workers=1,
-        virtual=False,
+        virtual=virtual,
     )
 
     with h5py.File(merged, "r") as h5f:
@@ -57,6 +64,53 @@ def test_create_mergedhdf5file_handles_datasets_missing_from_some_files(tmp_path
 
 
 @pytest.mark.parametrize("virtual", [True, False])
+@pytest.mark.parametrize(
+    ("first_shape", "second_shape"),
+    [
+        ((2, 3), (1, 1)),
+        ((1, 3, 2), (1, 2, 3)),
+        ((1, 1), (1,)),
+        ((0, 3), (0, 4)),
+    ],
+)
+def test_merge_rejects_incompatible_field_shapes_before_writing(
+    tmp_path, virtual, first_shape, second_shape
+):
+    paths = [tmp_path / f"snapshot.{i}.hdf5" for i in range(3)]
+    field = "/PartType0/Coordinates"
+    with h5py.File(paths[0], "w") as shard:
+        shard["PartType0/Masses"] = [1.0]
+    for path, shape in zip(paths[1:], [first_shape, second_shape]):
+        with h5py.File(path, "w") as shard:
+            shard.create_dataset(field, shape=shape, dtype=np.float64)
+
+    merged = tmp_path / "snapshot.hdf5"
+    with h5py.File(merged, "w") as previous:
+        previous["sentinel"] = [42]
+
+    with pytest.raises(ValueError, match="Incompatible shapes") as excinfo:
+        create_mergedhdf5file(merged, paths, max_workers=1, virtual=virtual)
+
+    message = str(excinfo.value)
+    assert field in message
+    for path, shape in zip(paths[1:], [first_shape, second_shape]):
+        assert f"{shape} in {path}" in message
+    with h5py.File(merged) as previous:
+        np.testing.assert_array_equal(previous["sentinel"][:], [42])
+
+
+def test_merge_reports_scalar_field_without_a_row_axis(tmp_path):
+    shard_path = tmp_path / "snapshot.0.hdf5"
+    merged = tmp_path / "snapshot.hdf5"
+    with h5py.File(shard_path, "w") as shard:
+        shard["Header/Time"] = 1.0
+
+    with pytest.raises(ValueError, match=r"/Header/Time.*snapshot\.0.*row axis"):
+        create_mergedhdf5file(merged, [shard_path], max_workers=1)
+    assert not merged.exists()
+
+
+@pytest.mark.parametrize("virtual", [True, False])
 def test_create_mergedhdf5file_rejects_incompatible_dtypes(tmp_path, virtual):
     first = tmp_path / "snapshot.0.hdf5"
     second = tmp_path / "snapshot.1.hdf5"
@@ -70,6 +124,23 @@ def test_create_mergedhdf5file_rejects_incompatible_dtypes(tmp_path, virtual):
     ):
         create_mergedhdf5file(merged, [first, second], max_workers=1, virtual=virtual)
     assert not merged.exists()
+
+
+@pytest.mark.parametrize("virtual", [True, False])
+def test_create_mergedhdf5file_keeps_last_shard_byte_order(tmp_path, virtual):
+    first = tmp_path / "snapshot.0.hdf5"
+    second = tmp_path / "snapshot.1.hdf5"
+    merged = tmp_path / "snapshot.hdf5"
+    for path, dtype, value in ((first, "<i8", 1), (second, ">i8", 2)):
+        with h5py.File(path, "w") as shard:
+            shard["PartType0/Masses"] = np.array([value], dtype=dtype)
+
+    create_mergedhdf5file(merged, [first, second], max_workers=1, virtual=virtual)
+
+    with h5py.File(merged, "r") as result:
+        masses = result["PartType0/Masses"]
+        assert masses.dtype == np.dtype(">i8")
+        np.testing.assert_array_equal(masses[:], [1, 2])
 
 
 @pytest.mark.parametrize("copy_masses", [True, False])
@@ -107,6 +178,57 @@ def test_virtual_merge_opens_sources_only_when_copying(
         assert result["PartType1/ParticleIDs"].is_virtual
         np.testing.assert_array_equal(result["PartType0/Masses"][:], [1, 2])
         np.testing.assert_array_equal(result["PartType1/ParticleIDs"][:], [10, 11])
+
+
+@pytest.mark.parametrize("virtual", [True, False])
+@pytest.mark.parametrize(
+    ("empty_shape", "empty_dtype"),
+    [((0,), np.float32), ((0, 3), np.float64)],
+    ids=["degenerate-shape", "other-dtype"],
+)
+def test_merge_ignores_shape_and_dtype_of_empty_shards(
+    tmp_path, virtual, empty_shape, empty_dtype
+):
+    files = [tmp_path / f"snapshot.{i}.hdf5" for i in range(3)]
+    for i, path in enumerate(files):
+        with h5py.File(path, "w") as shard:
+            if i == 1:
+                shard.create_dataset(
+                    "PartType0/Coordinates", shape=empty_shape, dtype=empty_dtype
+                )
+            else:
+                shard["PartType0/Coordinates"] = np.full((2, 3), i, dtype=np.float32)
+
+    merged = tmp_path / "snapshot.hdf5"
+    create_mergedhdf5file(merged, files, max_workers=1, virtual=virtual)
+
+    with h5py.File(merged, "r") as result:
+        coordinates = result["PartType0/Coordinates"]
+        assert coordinates.shape == (4, 3)
+        assert coordinates.dtype == np.float32
+        np.testing.assert_array_equal(
+            coordinates[:], np.repeat([[0.0] * 3, [2.0] * 3], 2, axis=0)
+        )
+
+
+@pytest.mark.parametrize("virtual", [True, False])
+def test_merge_uses_trailing_shape_of_non_empty_shard_after_empty_first(
+    tmp_path, virtual
+):
+    files = [tmp_path / f"snapshot.{i}.hdf5" for i in range(2)]
+    with h5py.File(files[0], "w") as shard:
+        shard.create_dataset("PartType0/Coordinates", shape=(0,), dtype=np.float64)
+    with h5py.File(files[1], "w") as shard:
+        shard["PartType0/Coordinates"] = np.ones((2, 3), dtype=np.float32)
+
+    merged = tmp_path / "snapshot.hdf5"
+    create_mergedhdf5file(merged, files, max_workers=1, virtual=virtual)
+
+    with h5py.File(merged, "r") as result:
+        coordinates = result["PartType0/Coordinates"]
+        assert coordinates.shape == (2, 3)
+        assert coordinates.dtype == np.float32
+        np.testing.assert_array_equal(coordinates[:], np.ones((2, 3)))
 
 
 @pytest.mark.parametrize(
