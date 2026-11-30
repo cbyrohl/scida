@@ -11,6 +11,14 @@ data is to use the [TNGLab](../supported_data.md#tnglab) online.
 
 ### [Working with the TNG-Cluster simulation](TNG-Cluster/basic.ipynb)
 
+### [Animate equatorial density in a GRMHD simulation](GRMHD/equatorial-density.ipynb)
+
+![Equatorial gas density at two consecutive simulation times](GRMHD/equatorial-density-preview.gif)
+
+This animation uses dumps 05000 and 05001 from the spin-zero MAD model in the
+[Illinois v3 GRMHD release](https://thz.astro.illinois.edu/v3_grmhd.html),
+licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
 ## Misc
 
 ### [Scida on TNGLab](TNGLab/scida.ipynb)
