@@ -345,3 +345,42 @@ def test_directory_with_non_hdf5_chunk_is_rejected(
         GadgetStyleSnapshot.validate_path(snapdir, fileprefix=fileprefix)
         == CandidateStatus.NO
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("entry", ["directory", "shard", "flat", "decoy"])
+def test_catalog_lookup_preserves_parent_path(tmp_path, entry):
+    root = tmp_path / "docs-snapshots"
+    root.mkdir()
+    snapshot, catalog = _create_arepo_snapshot_and_catalog(root)
+    if entry == "flat":
+        path = snapshot.rename(root / "minimal_TNG_snapshot_z0.hdf5")
+        catalog.rename(root / "minimal_TNG_group_z0.hdf5")
+    else:
+        snapdir = root / "snapdir_000"
+        snapdir.mkdir()
+        first = snapshot.rename(snapdir / "snap_000.0.hdf5")
+        with h5py.File(first, "r+") as shard:
+            header = shard["Header"].attrs
+            header["NumFilesPerSnapshot"] = 2
+            with h5py.File(snapdir / "snap_000.1.hdf5", "w") as empty:
+                attrs = empty.create_group("Header").attrs
+                attrs.update(header)
+                attrs["NumPart_ThisFile"] = np.zeros_like(header["NumPart_ThisFile"])
+
+        # A catalog in a different simulation must never be attached.
+        catalog_root = tmp_path / "docs-groupsshots" if entry == "decoy" else root
+        groups = catalog_root / "groups_000"
+        groups.mkdir(parents=True)
+        catalog.rename(groups / "fof_subhalo_tab_000.0.hdf5")
+        path = first if entry == "shard" else snapdir
+
+    ds = load(path, units=False)
+    if entry == "decoy":
+        assert ds.catalog is None
+    else:
+        assert isinstance(ds.catalog, ArepoCatalog)
+        expected = np.repeat([0, 1, 2, ds.misc["unboundID"]], [40, 30, 20, 10])
+        np.testing.assert_array_equal(
+            ds.data["PartType0"]["GroupID"].compute(), expected
+        )

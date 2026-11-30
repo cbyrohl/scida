@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 import dask
@@ -259,25 +260,34 @@ class ArepoSnapshot(SpatialCartesian3DMixin, GadgetStyleSnapshot):
         -------
         None
         """
-        p = str(self.path)
-        # order of candidates matters. For Illustris "groups" must precede "fof_subhalo_tab"
+        path = Path(self.path)
+        parent = path.parent
+        prefix, _, number = parent.name.partition("_")
+        # An explicit shard may have its catalog shard in a sibling groups_NNN
+        # directory. Only that matching snapshot directory is part of the layout.
+        if (
+            prefix in {"snapdir", "snap", "snapshot"}
+            and number.isdecimal()
+            and path.name.split(".", 1)[0] in {f"snap_{number}", f"snapshot_{number}"}
+            and path.is_file()
+        ):
+            parent = parent.parent
+
+        relative = str(path.relative_to(parent))
+        # For Illustris, "groups" must precede "fof_subhalo_tab".
         candidates = [
-            p.replace("snapshot", "group"),
-            p.replace("snapshot", "groups"),
-            p.replace("snap", "groups"),
-            p.replace("snap", "group"),
-            p.replace("snapdir", "groups").replace("snap", "groups"),
-            p.replace("snapdir", "groups").replace("snap", "fof_subhalo_tab"),
+            relative.replace("snapshot", "group"),
+            relative.replace("snapshot", "groups"),
+            relative.replace("snap", "groups"),
+            relative.replace("snap", "group"),
+            relative.replace("snapdir", "groups").replace("snap", "groups"),
+            relative.replace("snapdir", "groups").replace("snap", "fof_subhalo_tab"),
         ]
-        for candidate in candidates:
-            if not os.path.exists(candidate):
-                continue
-            if candidate == p:
-                continue  # do not set catalog to snapshot itself
-            if candidate == self.path:
-                continue
-            self.catalog = candidate
-            break
+        for name in candidates:
+            candidate = parent / name
+            if candidate != path and candidate.exists():
+                self.catalog = str(candidate)
+                break
 
     def register_field(
         self, parttype: str, name: str | None = None, construct: bool = False
