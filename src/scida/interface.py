@@ -104,6 +104,20 @@ def _zarr_save_path(destination: Path, overwrite: bool) -> Iterator[Path]:
             shutil.rmtree(work)
 
 
+def _zarr_entries(
+    container: FieldContainer | dict[str, Any], prefix: str = ""
+) -> Iterator[tuple[str, Any]]:
+    """Yield group paths and array leaves from a selected field tree."""
+    for name, value in container.items():
+        path = zarr.util.normalize_storage_path(f"{prefix}/{name}")
+        if isinstance(value, (FieldContainer, dict)):
+            if path:
+                yield path, value
+            yield from _zarr_entries(value, path)
+        else:
+            yield path, value
+
+
 class MixinMeta(type):
     """
     Metaclass for Mixin classes.
@@ -381,8 +395,12 @@ class BaseDataset(metaclass=MixinMeta):
             additional attributes to save in the root group
         fname: str
             Filename to save to.
-        fields: str or dict
-            dictionary of dask arrays to save. If equal to 'all', save all fields in current dataset.
+        fields: str, dict, or FieldContainer
+            Use "all" to save every public field, including derived fields, or
+            pass a field container to export its tree. A dictionary maps group
+            paths to lists of field names or to dictionaries of supplied arrays.
+            For example, {"": ["Flux"], "Survey/Camera": ["Flux"]} selects a
+            root field and a nested field.
         overwrite
             Write the replacement to a temporary sibling before publishing it.
             Existing groups and arrays inside the source Zarr store are protected
@@ -414,29 +432,44 @@ class BaseDataset(metaclass=MixinMeta):
                 raise ValueError(
                     "Cannot overwrite a group or array inside the source Zarr store."
                 )
-        if isinstance(fields, str):
-            if fields != "all":
-                raise ValueError("Invalid field specifier.")
-            fields = {p: self.data[p].keys() for p in self.data}
-        elif not isinstance(fields, dict):
-            raise ValueError("Invalid type for fields.")
-        selected = {
-            p: spec if isinstance(spec, dict) else {k: self.data[p][k] for k in spec}
-            for p, spec in fields.items()
-        }
+        selection: FieldContainer | dict[str, Any]
+        if isinstance(fields, str) and fields == "all":
+            selection = self.data
+        elif isinstance(fields, FieldContainer):
+            selection = fields
+        elif isinstance(fields, dict):
+            selection = {}
+            for path, members in fields.items():
+                if isinstance(members, dict):
+                    selection[path] = members
+                else:
+                    container = self.data
+                    for part in zarr.util.normalize_storage_path(path).split("/"):
+                        if part:
+                            container = container[part]
+                    selection[path] = {name: container[name] for name in members}
+        else:
+            raise ValueError("Invalid field specifier.")
+        entries = list(_zarr_entries(selection))
 
         with _zarr_save_path(Path(fname).absolute(), overwrite) as output:
             store = zarr.DirectoryStore(str(output), **(zarr_kwargs or {}))
             root = zarr.group(store, overwrite=overwrite)
-            self._write_zarr(root, selected, cast_uints, extra_attrs)
+            self._write_zarr(root, entries, overwrite, cast_uints, extra_attrs)
 
     def _write_zarr(
         self,
         root: zarr.Group,
-        selected: dict[str, dict[str, Any]],
+        entries: list[tuple[str, Any]],
+        overwrite: bool,
         cast_uints: bool,
         extra_attrs: dict[str, Any] | None,
     ) -> None:
+        if not overwrite:
+            for path, _ in entries:
+                if path in root:
+                    raise ValueError(f"Zarr path '{path}' already exists.")
+
         # Metadata
         defaultattributes = ["Config", "Header", "Parameters"]
         for dctname in defaultattributes:
@@ -452,27 +485,25 @@ class BaseDataset(metaclass=MixinMeta):
         # Data
         tasks = []
         units_to_save = {}
-        for p, arrays in selected.items():
-            root.create_group(p)
-            for k, arr in arrays.items():
-                if hasattr(arr, "magnitude"):  # if we have units, remove those here
-                    units_to_save[(p, k)] = str(arr.units)
-                    arr = arr.magnitude
-                if np.any(np.isnan(arr.shape)):
-                    arr.compute_chunk_sizes()  # very inefficient (have to do it separately for every array)
-                    arr = arr.rechunk(chunks="auto")
-                if cast_uints:
-                    if arr.dtype == np.uint64:
-                        arr = arr.astype(np.int64)
-                    elif arr.dtype == np.uint32:
-                        arr = arr.astype(np.int32)
-                task = da.to_zarr(
-                    arr, root.store, component=f"{p}/{k}", overwrite=True, compute=False
-                )
-                tasks.append(task)
+        for path, arr in entries:
+            if isinstance(arr, (FieldContainer, dict)):
+                root.require_group(path)
+                continue
+            if hasattr(arr, "magnitude"):
+                units_to_save[path] = str(arr.units)
+                arr = arr.magnitude
+            if np.any(np.isnan(arr.shape)):
+                arr.compute_chunk_sizes()
+                arr = arr.rechunk(chunks="auto")
+            if cast_uints:
+                if arr.dtype == np.uint64:
+                    arr = arr.astype(np.int64)
+                elif arr.dtype == np.uint32:
+                    arr = arr.astype(np.int32)
+            tasks.append(da.to_zarr(arr, root.store, component=path, compute=False))
         dask.compute(tasks)
-        for (p, k), unit_str in units_to_save.items():
-            root[p][k].attrs["units"] = make_serializable(unit_str)
+        for path, units in units_to_save.items():
+            root[path].attrs["units"] = units
 
 
 class Dataset(BaseDataset):
