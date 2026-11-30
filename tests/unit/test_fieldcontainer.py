@@ -291,6 +291,64 @@ class TestFieldContainerInfo:
 
 @pytest.mark.unit
 class TestFieldContainerDataFrame:
+    @pytest.mark.parametrize("fields", [None, ["vel", "vel0"], ["vel0", "vel"]])
+    def test_get_dataframe_rejects_ambiguous_columns(self, fields):
+        container = FieldContainer()
+        container["vel"] = da.from_array([[1, 2], [3, 4]])
+        container["vel0"] = da.from_array([10, 20])
+        with pytest.raises(ValueError, match="column 'vel0'") as conflict:
+            if fields is None:
+                _ = container.dataframe
+            else:
+                container.get_dataframe(fields)
+        assert "component 0 of field 'vel'" in str(conflict.value)
+        assert "field 'vel0'" in str(conflict.value)
+
+    def test_get_dataframe_rejects_two_expanded_vector_components(self):
+        container = FieldContainer()
+        container["v"] = da.ones((2, 11))
+        container["v1"] = da.zeros((2, 2))
+        with pytest.raises(ValueError, match="column 'v10'") as conflict:
+            container.get_dataframe()
+        assert "component 10 of field 'v'" in str(conflict.value)
+        assert "component 0 of field 'v1'" in str(conflict.value)
+
+    @pytest.mark.parametrize(
+        "fields,columns,expected",
+        [
+            (["vel0"], ["vel0"], [[10], [20]]),
+            (["vel"], ["vel0", "vel1"], [[1, 2], [3, 4]]),
+            (["vel1"], ["vel1"], [[2], [4]]),
+            (["vel0", "vel0"], ["vel0"], [[10], [20]]),
+            (["vel", "vel", "vel1"], ["vel0", "vel1"], [[1, 2], [3, 4]]),
+            (["vel1", "vel", "vel1"], ["vel1", "vel0"], [[2, 1], [4, 3]]),
+        ],
+    )
+    def test_get_dataframe_column_values_and_laziness(self, fields, columns, expected):
+        from dask import delayed
+
+        reads = []
+
+        @delayed
+        def read_array(name, values):
+            reads.append(name)
+            return np.array(values)
+
+        container = FieldContainer()
+        container["vel"] = da.from_delayed(
+            read_array("vector", [[1, 2], [3, 4]]), shape=(2, 2), dtype=int
+        )
+        container["vel0"] = da.from_delayed(
+            read_array("scalar", [10, 20]), shape=(2,), dtype=int
+        )
+
+        frame = container.get_dataframe(fields)
+        assert list(frame.columns) == columns
+        assert reads == []
+        result = frame.compute(scheduler="synchronous")
+        np.testing.assert_array_equal(result.to_numpy(), expected)
+        assert set(reads) == {"scalar" if fields[0] == "vel0" else "vector"}
+
     def test_get_dataframe_1d(self):
         fc = FieldContainer()
         fc["x"] = da.arange(10)
