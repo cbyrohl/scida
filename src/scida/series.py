@@ -97,7 +97,7 @@ class DatasetSeries(object):
     names: list
         list of names for datasets
     hash: str
-        hash of the object, constructed from dataset paths.
+        Metadata cache key for the ordered dataset paths and effective dataset class.
     """
 
     def __init__(
@@ -129,18 +129,17 @@ class DatasetSeries(object):
         interface_kwargs:
             keyword arguments to pass to interface class
         """
-        self.paths = paths
+        # Bind relative paths now so delayed reads use the same files as the cache.
+        # Keep symlinks: datasets locate sibling files, such as catalogs, by path.
+        self.paths = [
+            Path(os.path.abspath(p)) if isinstance(p, Path) else os.path.abspath(p)
+            for p in paths
+        ]
         self.names = names
-        self.hash = hash_path("".join([str(p) for p in paths]))
         self._metadata = None
-        self._metadatafile = return_cachefile_path(os.path.join(self.hash, "data.json"))
         self.lazy = lazy
-        if overwrite_cache and os.path.exists(self._metadatafile):
-            os.remove(self._metadatafile)
-        for p in paths:
-            if not (isinstance(p, Path)):
-                p = Path(p)
-            if not (p.exists()):
+        for p in self.paths:
+            if not os.path.exists(p):
                 raise ValueError("Specified path '%s' does not exist." % p)
         dec = delay_init  # lazy loading
 
@@ -151,7 +150,21 @@ class DatasetSeries(object):
         datasetclass = create_datasetclass_with_mixins(datasetclass, mixins)
         self._dataset_cls = datasetclass
 
-        gen = map_interface_args(paths, *interface_args, **ikw)
+        # Precomposed classes can share a generated name but use different mixins.
+        identity = {
+            "version": 1,
+            "paths": [os.path.realpath(p) for p in self.paths],
+            "dataset_mro": [
+                (cls.__module__, cls.__qualname__)
+                for cls in getattr(datasetclass, "__mro__", ())
+            ],
+        }
+        self.hash = hash_path(json.dumps(identity))
+        self._metadatafile = return_cachefile_path(os.path.join(self.hash, "data.json"))
+        if overwrite_cache and os.path.exists(self._metadatafile):
+            os.remove(self._metadatafile)
+
+        gen = map_interface_args(self.paths, *interface_args, **ikw)
         self.datasets = [dec(datasetclass)(p, *a, **kw) for p, a, kw in gen]
 
         if self.metadata is None:
