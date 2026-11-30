@@ -1076,6 +1076,12 @@ def wrap_func_scalar(
 
 def _can_cast_group_result(value, dtype):
     if not np.can_cast(value.dtype, dtype, casting="safe"):
+        if value.dtype.kind in "iu" and dtype.kind in "iu":
+            bounds = np.iinfo(dtype)
+            # Python integers keep signed and unsigned extrema exact.
+            return value.size == 0 or (
+                bounds.min <= int(value.min()) and int(value.max()) <= bounds.max
+            )
         return False
     if value.dtype.kind not in "iu" or dtype.kind not in "fc":
         return True
@@ -1603,6 +1609,9 @@ def map_group_operation(
             shape = (1,)
 
     dtype = np.dtype(dtype if dtype is not None else np.float64)
+    # Preserve the legacy missing-group marker for unsigned results.
+    if dtype.kind == "u" and np.ndim(fill_value) == 0 and fill_value == -1:
+        fill_value = np.iinfo(dtype).max
     entry_nbytes_out = dtype.itemsize * np.prod(shape)
 
     # list_chunkedges refers to bounds of index intervals to be processed together

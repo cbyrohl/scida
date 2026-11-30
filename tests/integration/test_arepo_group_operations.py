@@ -1,4 +1,5 @@
 import dask.array as da
+import h5py
 import numpy as np
 import pytest
 
@@ -43,6 +44,63 @@ def test_grouped_sum_reports_float32_result_dtype(tmp_path):
     actual = result.compute()
     assert actual.dtype == np.float32
     np.testing.assert_array_equal(actual, [40, 30, 20])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("fill_value", "expected_fill"), [(-1, np.iinfo(np.uint64).max), (99, 99)]
+)
+def test_grouped_function_fills_empty_unsigned_groups(
+    tmp_path, fill_value, expected_fill
+):
+    snapshot_path, catalog_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    with h5py.File(catalog_path, "r+") as catalog:
+        catalog["Group/GroupLenType"][1, 0] = 0
+        catalog["Group/GroupLen"][1] = 0
+        catalog["Subhalo/SubhaloLenType"][2, 0] = 0
+        catalog["Subhalo/SubhaloLen"][2] = 0
+    snap = load(snapshot_path, catalog=catalog_path, units=False)
+    particle_ids = np.arange(100, dtype=np.uint64)
+
+    def first_id(values, fill_value=fill_value):
+        return values[0]
+
+    result = snap.grouped(particle_ids).apply(first_id).evaluate(compute=False)
+
+    assert result.dtype == np.uint64
+    actual = result.compute()
+    assert actual.dtype == np.uint64
+    np.testing.assert_array_equal(actual, np.array([0, expected_fill, 40], dtype="u8"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("sample", "later", "fits"),
+    [
+        (np.int32(0), np.int64(1), True),
+        (np.int32(0), np.int64(2**31), False),
+        (np.int64(0), np.uint64(2**63 - 1), True),
+        (np.int64(0), np.uint64(2**63), False),
+        (np.uint64(0), np.int64(-1), False),
+    ],
+)
+def test_grouped_function_checks_integer_values_against_inferred_dtype(
+    sample, later, fits
+):
+    values = da.arange(2, chunks=1)
+
+    def custom(value):
+        return sample if value[0] == 0 else later
+
+    result = map_group_operation(
+        custom, np.arange(2), np.ones(2, dtype=np.int64), {"value": values}
+    )
+    assert result.dtype == sample.dtype
+    if fits:
+        np.testing.assert_array_equal(result.compute(), [int(sample), int(later)])
+    else:
+        with pytest.raises(TypeError, match="Declare a dtype keyword"):
+            result.compute()
 
 
 @pytest.mark.integration
