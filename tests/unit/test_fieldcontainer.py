@@ -2,7 +2,7 @@ import dask.array as da
 import numpy as np
 import pytest
 
-from scida.fields import FieldContainer, FieldRecipe, FieldType, walk_container
+from scida.fields import FieldContainer
 
 
 @pytest.mark.unit
@@ -116,6 +116,30 @@ class TestFieldContainerKeys:
 
 @pytest.mark.unit
 class TestFieldContainerCopy:
+    def test_copy_preserves_named_hierarchy_in_one_traversal(self, monkeypatch):
+        source = FieldContainer(name="root")
+        source.add_container("snapshot")
+        source["snapshot"].add_container("gas")
+        source["snapshot"]["gas"].add_container("metals")
+        root_copy = FieldContainer.copy
+        visits = []
+
+        def counted_copy(container, *args, **kwargs):
+            visits.append(container)
+            return root_copy(container, *args, **kwargs)
+
+        monkeypatch.setattr(FieldContainer, "copy", counted_copy)
+        copied = source.copy()
+        assert len(visits) <= 4
+        assert copied.name == source.name
+        original = source
+        for name in ["snapshot", "gas", "metals"]:
+            assert copied[name] is not original[name]
+            assert copied[name].name == original[name].name == name
+            assert copied[name].parent is copied
+            assert original[name].parent is original
+            copied, original = copied[name], original[name]
+
     def test_copy_fields(self):
         fc = FieldContainer()
         fc["field1"] = da.ones(10)
@@ -196,6 +220,157 @@ class TestFieldContainerContainers:
 
 @pytest.mark.unit
 class TestFieldContainerMerge:
+    def test_merge_detaches_a_shared_group_before_editing_it(self):
+        source = FieldContainer(containers=["gas", "stars"])
+        source["gas"]["temperature"] = da.ones(3)
+        dest = FieldContainer()
+        dest.add_container(source["stars"], name="gas")
+
+        dest.merge(source, overwrite=False)
+
+        assert dest["gas"]["temperature"] is source["gas"]["temperature"]
+        assert dest["gas"].parent is dest
+        assert source["stars"].keys() == []
+        assert source["stars"].parent is source
+
+    def test_merge_into_source_descendant(self):
+        root = FieldContainer(containers=["child"])
+        with pytest.raises(ValueError, match="descendant"):
+            root["child"].merge(root)
+        assert root["child"].keys() == []
+
+    @pytest.mark.parametrize("overwrite", [False, True])
+    def test_recursive_merge_respects_precedence_and_keeps_source(self, overwrite):
+        destination = FieldContainer()
+        source = FieldContainer()
+        for root, value, unique_name in [
+            (destination, 10, "existing"),
+            (source, 20, "incoming"),
+        ]:
+            root.add_container("group")
+            root["group"].add_container("nested")
+            for group in [root, root["group"], root["group"]["nested"]]:
+                group["conflict"] = da.from_array([value])
+                group[unique_name] = da.from_array([value + 1])
+
+        destination.merge(source, overwrite=overwrite)
+        for merged, original in [
+            (destination, source),
+            (destination["group"], source["group"]),
+            (destination["group"]["nested"], source["group"]["nested"]),
+        ]:
+            assert merged["conflict"].compute().item() == (20 if overwrite else 10)
+            assert merged["existing"].compute().item() == 11
+            assert merged["incoming"].compute().item() == 21
+            assert original["conflict"].compute().item() == 20
+            assert original["incoming"].compute().item() == 21
+            assert "existing" not in original
+
+    def test_incoming_subtree_has_independent_containers_and_parents(self):
+        source = FieldContainer()
+        source.add_container("particles")
+        source["particles"].add_container("gas")
+        source["particles"]["gas"]["mass"] = da.ones(3)
+        source["particles"]["gas"].add_alias("m", "mass")
+
+        destination = FieldContainer()
+        destination.merge(source)
+        particles = destination["particles"]
+        gas = particles["gas"]
+        assert particles.name == "particles" and gas.name == "gas"
+        assert particles.parent is destination and gas.parent is particles
+        assert source["particles"].parent is source
+        assert source["particles"]["gas"].parent is source["particles"]
+        gas["m"] = da.zeros(3)
+        np.testing.assert_array_equal(gas["mass"].compute(), [0, 0, 0])
+        np.testing.assert_array_equal(
+            source["particles"]["gas"]["m"].compute(), [1, 1, 1]
+        )
+
+    @pytest.mark.parametrize("overwrite", [False, True])
+    @pytest.mark.parametrize("source_is_group", [False, True])
+    def test_group_and_field_compete_for_one_name(self, overwrite, source_is_group):
+        left, right = FieldContainer(), FieldContainer()
+        group_side, field_side = (right, left) if source_is_group else (left, right)
+        group_side.add_container("gas")
+        group_side["gas"]["mass"] = da.from_array([5])
+        field_side["gas"] = da.from_array([7])
+
+        left.merge(right, overwrite=overwrite)
+        group_wins = source_is_group == overwrite
+        if group_wins:
+            assert left["gas"]["mass"].compute().item() == 5
+            assert "gas" not in left.keys(withgroups=False)
+        else:
+            assert left["gas"].compute().item() == 7
+            assert "gas" not in left.keys(withfields=False, withrecipes=False)
+
+    @pytest.mark.parametrize("overwrite", [False, True])
+    def test_alias_and_incoming_physical_field_precedence(self, overwrite):
+        left, right = FieldContainer(), FieldContainer()
+        left["mass"] = da.from_array([5])
+        left.add_alias("m", "mass")
+        right["m"] = da.from_array([7])
+
+        left.merge(right, overwrite=overwrite)
+        assert left["m"].compute().item() == (7 if overwrite else 5)
+        assert left["mass"].compute().item() == 5
+        assert right["m"].compute().item() == 7
+
+    @pytest.mark.parametrize("overwrite", [False, True])
+    @pytest.mark.parametrize(
+        "left_kind,right_kind",
+        [
+            ("field", "lazy"),
+            ("cached", "field"),
+            ("cached", "lazy"),
+            ("lazy", "cached"),
+        ],
+    )
+    def test_recipe_conflicts(self, overwrite, left_kind, right_kind):
+        left, right = FieldContainer(), FieldContainer()
+        calls = []
+        for group, kind, value in [(left, left_kind, 10), (right, right_kind, 20)]:
+            if kind == "field":
+                group["result"] = da.from_array([value])
+            else:
+
+                @group.register_field(name="result")
+                def recipe(container, value=value):
+                    calls.append(value)
+                    return da.from_array([value])
+
+                if kind == "cached":
+                    assert group["result"].compute().item() == value
+
+        calls_before_merge = list(calls)
+        left.merge(right, overwrite=overwrite)
+        assert calls == calls_before_merge
+        winner = right_kind if overwrite else left_kind
+        assert ("result" in left.keys(withfields=False)) == (winner != "field")
+        assert ("result" in right.keys(withfields=False)) == (right_kind != "field")
+        assert ("result" in right.keys(withrecipes=False)) == (right_kind != "lazy")
+        assert left["result"].compute().item() == (20 if overwrite else 10)
+        assert right["result"].compute().item() == 20
+
+    @pytest.mark.parametrize("overwrite,expected", [(True, 3), (False, 2)])
+    def test_fieldlength_after_merge(self, overwrite, expected):
+        destination, source = FieldContainer(), FieldContainer()
+        destination["mass"] = da.ones(2)
+        source["mass"] = da.ones(3)
+        assert destination.fieldlength == 2
+        destination.merge(source, overwrite=overwrite)
+        assert destination.fieldlength == expected
+        assert source.fieldlength == 3
+
+    def test_adding_a_different_length_field_invalidates_cached_length(self):
+        left, right = FieldContainer(), FieldContainer()
+        left["x"] = da.ones(2)
+        right["y"] = da.ones(3)
+        assert left.fieldlength == 2
+        left.merge(right, overwrite=False)
+        assert left.fieldlength is None
+
     def test_merge_root_fields(self):
         fc1 = FieldContainer()
         fc1["field1"] = da.ones(5)
