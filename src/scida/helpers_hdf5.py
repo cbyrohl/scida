@@ -172,7 +172,11 @@ def create_mergedhdf5file(
     nonvirtual_datasets: list[str] | None = None,
 ):
     """
-    Creates a virtual hdf5 file from list of given files. Virtual by default.
+    Merge HDF5 fields along their first axis, using virtual datasets by default.
+
+    A field may be absent from individual files and its row count may vary.
+    Its trailing dimensions and numeric dtype must match across all files that
+    contain rows of it. Empty (zero-row) shards are not checked.
 
     Parameters
     ----------
@@ -213,23 +217,43 @@ def create_mergedhdf5file(
     datasets = set([item[0] for r in result for item in r["datasets"]])
     datasets = {d for d in datasets if not d.lstrip("/").startswith("_chunks")}
 
-    shapes = OrderedDict((d, {}) for d in datasets)
-    dtypes = {}
+    entries: dict[str, list[tuple[int, tuple, np.dtype]]] = {d: [] for d in datasets}
     for i, r in enumerate(result):
         for name, shape, dtype in r["datasets"]:
-            if name in datasets:
-                dtype = np.dtype(dtype)
-                previous = dtypes.setdefault(name, dtype)
-                if (
-                    dtype.newbyteorder("=") != previous.newbyteorder("=")
-                    or dtype.metadata != previous.metadata
-                ):
-                    first = files[next(iter(shapes[name]))]
-                    raise ValueError(
-                        f"Incompatible dtypes for {name}: {previous} in {first} "
-                        f"and {dtype} in {files[i]}."
-                    )
-                shapes[name][i] = shape
+            if name not in datasets:
+                continue
+            if not shape:
+                raise ValueError(f"Scalar field {name} in {files[i]} has no row axis.")
+            entries[name].append((i, tuple(shape), np.dtype(dtype)))
+
+    shapes = OrderedDict((d, {}) for d in datasets)
+    dtypes = {}
+    for name, field_entries in entries.items():
+        # Empty shards contribute no rows, so their trailing shape and dtype
+        # are not checked unless the field is empty in every shard.
+        checked = [e for e in field_entries if e[1][0] > 0] or field_entries
+        for (i0, shape0, dtype0), (i, shape, dtype) in zip(checked, checked[1:]):
+            if shape[1:] != shape0[1:]:
+                raise ValueError(
+                    f"Incompatible shapes for {name}: {shape0} in "
+                    f"{files[i0]} and {shape} in {files[i]}. "
+                    "Only the row count may differ."
+                )
+            if (
+                dtype.kind in "biufc"
+                and dtype0.kind in "biufc"
+                and dtype.metadata is None
+                and dtype0.metadata is None
+                and dtype.newbyteorder("=") != dtype0.newbyteorder("=")
+            ):
+                raise ValueError(
+                    f"Incompatible dtypes for {name}: {dtype0} in {files[i0]} "
+                    f"and {dtype} in {files[i]}."
+                )
+        # Use the last checked shard's trailing shape and dtype for the field.
+        _, reference_shape, dtypes[name] = checked[-1]
+        for i, shape, _ in field_entries:
+            shapes[name][i] = (shape[0],) + reference_shape[1:]
 
     # get shapes of the respective chunks
     chunks = {}
