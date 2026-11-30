@@ -291,3 +291,42 @@ def test_merge_groupwise_shape_still_checks_fields_with_same_parent(tmp_path):
         create_mergedhdf5file(
             tmp_path / "merged.h5", [source], max_workers=1, groupwise_shape=True
         )
+
+
+def test_virtual_concat_preserves_slices_across_empty_and_missing_shards(tmp_path):
+    files = []
+    arrays = []
+    for index, rows in enumerate((2, None, 0, 3)):
+        path = tmp_path / f"shard_{index}.h5"
+        with h5py.File(path, "w") as shard:
+            shard.create_group("Particles")
+            if rows is not None:
+                values = np.full((rows, 2, 3), index, dtype=">i4")
+                shard["Particles/Field"] = values
+                arrays.append(values)
+        files.append(path)
+
+    cache = tmp_path / "cache.h5"
+    create_mergedhdf5file(cache, files, virtual=True, max_workers=1)
+    with h5py.File(cache) as merged:
+        field = merged["Particles/Field"]
+        assert field.is_virtual
+        assert field.dtype == arrays[0].dtype
+        np.testing.assert_array_equal(field[:], np.concatenate(arrays))
+
+    with h5py.File(files[-1], "r+") as shard:
+        shard["Particles/Field"][0, 1, 2] = 17
+    with h5py.File(cache) as merged:
+        assert merged["Particles/Field"][2, 1, 2] == 17
+
+
+def test_virtual_concat_rejects_mismatched_vector_width(tmp_path):
+    files = []
+    for index, width in enumerate((3, 1)):
+        path = tmp_path / f"shard_{index}.h5"
+        with h5py.File(path, "w") as shard:
+            shard["Vectors"] = np.ones((2, width))
+        files.append(path)
+
+    with pytest.raises(ValueError):
+        create_mergedhdf5file(tmp_path / "cache.h5", files, virtual=True, max_workers=1)
