@@ -9,7 +9,6 @@ import logging
 import os
 import pathlib
 import tempfile
-from functools import partial
 from os.path import join
 from typing import Any
 
@@ -647,8 +646,22 @@ def load_datadict_old(
 
     data: dict[str, Any] = {}
     tree: dict[str, Any] = {}
+    file_identity = None
     if filetype == "hdf5":
         walk_hdf5file(location, tree)
+        # Capture identity while the file is open, before deferred fields are built.
+        stat = (
+            os.fstat(file.id.get_vfd_handle())
+            if os.name == "posix" and file.driver == "sec2"
+            else os.stat(location)
+        )
+        file_identity = (
+            os.path.realpath(location),
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+        )
     elif filetype == "zarr":
         walk_zarrfile(location, tree)
     else:
@@ -684,7 +697,9 @@ def load_datadict_old(
         get_container_from_path(group, rootcontainer, create_missing=True)
 
     # For multipart HDF5, location is the cache file for the selected prefix.
-    source_token = tokenize(filetype, os.path.abspath(location), token, chunksize)
+    source_token = tokenize(
+        filetype, os.path.abspath(location), token, chunksize, file_identity
+    )
     stored_names = (
         file["__dask_tokenize__"].attrs if "__dask_tokenize__" in file else {}
     )
@@ -695,14 +710,13 @@ def load_datadict_old(
         # ignore if scalar
         if len(dataset[1]) == 0:
             continue
-        fpath = "/".join(dataset[0].split("/")[:-1])
+        fieldpath = dataset[0]
+        fpath, _, fieldname = fieldpath.rpartition("/")
         toload = fpath == "" or fpath in datagroups
         if not toload:
             continue
 
         container = get_container_from_path(fpath, rootcontainer)
-        fieldpath = dataset[0]
-        fieldname = fieldpath.rsplit("/", 1)[-1]
         # Stored names can repeat, so include them without replacing field identity.
         name = "Dataset-" + tokenize(
             source_token, fieldpath, stored_names.get(fieldpath.strip("/"))
@@ -710,7 +724,7 @@ def load_datadict_old(
 
         # we do not support HDF5 vlen dtype
         if filetype == "hdf5":
-            hds = file[dataset[0]]
+            hds = file[fieldpath]
             dt = hds.dtype
             if h5py.check_vlen_dtype(dt):
                 log.warning(
@@ -930,50 +944,29 @@ def _add_hdf5arr_to_fieldcontainer(
     -------
     None
     """
-    if not lazy:
+
+    def field(arrs, **kwargs):
         hds = file[fieldpath]
-        ds = da.from_array(
+        array_name = name
+        if isinstance(hds, h5py.Dataset):
+            # DataFrame expressions tokenize the graph, including the live HDF5
+            # source. Give this instance its field token without reading its data.
+            hds.__dask_tokenize__ = lambda: name
+            # Dask combines that token with the resolved chunk layout.
+            array_name = None
+        return da.from_array(
             hds,
             chunks=chunksize,
-            name=name,
+            name=array_name,
             inline_array=inline_array,
         )
-        container[fieldname] = ds
-        return
 
-    def field(
-        arrs,
-        snap=None,
-        h5path="",
-        chunksize="",
-        name="",
-        inline_array=False,
-        file=None,
-        **kwargs,
-    ):
-        """
-        helper function to load resource field into dask array
-        """
-        hds = file[h5path]
-        arr = da.from_array(
-            hds,
-            chunks=chunksize,
-            name=name,
-            inline_array=inline_array,
-        )
-        return arr
-
-    fnc = partial(
-        field,
-        h5path=fieldpath,
-        chunksize=chunksize,
-        name=name,
-        inline_array=inline_array,
-        file=file,
-    )
-    container.register_field(
-        name=fieldname, description=fieldname + ": lazy field from disk"
-    )(fnc)
+    if lazy:
+        container.register_field(
+            name=fieldname, description=fieldname + ": lazy field from disk"
+        )(field)
+    else:
+        container[fieldname] = field(container)
 
 
 def _get_chunkedfiles(path, fileprefix: str | None = "", choose_prefix=False) -> list:
