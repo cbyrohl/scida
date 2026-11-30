@@ -2,6 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from shutil import copyfile
 from threading import Event
 
 import dask
@@ -223,6 +224,77 @@ def test_tngcluster_zoom_fuzz_selection(options, expected):
     particles = snap.return_data(zoomID=0, **options)["PartType0"]["ParticleIDs"]
 
     np.testing.assert_array_equal(particles.compute(), expected)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("layout", "catalog_numbers"),
+    [
+        ("flat", [0, 2, 3]),  # equal counts, different IDs
+        ("flat", [3]),  # only the last snapshot has a catalog
+        ("directories", [0, 3]),  # gap between matching catalogs
+        ("trimmed", [0, 2, 3]),
+    ],
+)
+def test_series_pairs_catalogs_by_snapshot_id(tmp_path, layout, catalog_numbers):
+    snap_template, cat_template = _create_arepo_snapshot_and_catalog(tmp_path)
+    output = tmp_path / "run" / "output"
+    output.mkdir(parents=True)
+    numbers = [0, 1, 3]
+    suffix = "_trimmed" if layout == "trimmed" else ""
+    for number in numbers:
+        path = output / f"snap_{number:03d}{suffix}.hdf5"
+        if layout == "directories":
+            path = output / f"snapdir_{number:03d}" / f"snap_{number:03d}.0.hdf5"
+            path.parent.mkdir()
+        copyfile(snap_template, path)
+        with h5py.File(path, "r+") as snapshot:
+            snapshot["PartType0/Masses"][:] = number + 1
+
+    for number in catalog_numbers:
+        path = output / f"groups_{number}{suffix}.hdf5"
+        if layout == "directories":
+            path = output / f"groups_{number}" / f"fof_subhalo_tab_{number}.0.hdf5"
+            path.parent.mkdir()
+        copyfile(cat_template, path)
+        with h5py.File(path, "r+") as catalog:
+            catalog["Group/GroupMass"][:] = number + 10
+    if layout == "trimmed":
+        # A full-run catalog need not describe the particle ordering of an export.
+        copyfile(cat_template, output / "groups_001.hdf5")
+
+    series = load(output.parent, units=False)
+
+    assert len(series) == len(numbers)
+    for index, number in enumerate(numbers):
+        snapshot = series.get_dataset(index)
+        np.testing.assert_array_equal(
+            snapshot.data["PartType0"]["Masses"].compute(), number + 1
+        )
+        if number in catalog_numbers:
+            np.testing.assert_array_equal(
+                snapshot.data["Group"]["GroupMass"].compute(), number + 10
+            )
+        else:
+            assert snapshot.catalog is None
+            assert "Group" not in snapshot.data
+
+
+@pytest.mark.integration
+def test_explicit_catalog_resolves_ambiguous_series_catalogs(tmp_path):
+    snapshot, catalog = _create_arepo_snapshot_and_catalog(tmp_path)
+    copyfile(snapshot, tmp_path / "snap_001.hdf5")
+    other = tmp_path / "groups_0.hdf5"
+    copyfile(catalog, other)
+    with h5py.File(other, "r+") as source:
+        source["Group/GroupMass"][:] = 17
+
+    with pytest.raises(ValueError, match="Ambiguous catalog paths"):
+        load(tmp_path, units=False)
+
+    series = load(tmp_path, catalog=[other, "none"], units=False)
+    np.testing.assert_array_equal(series[0].data["Group"]["GroupMass"].compute(), 17)
+    assert "Group" not in series[1].data
 
 
 @pytest.mark.integration
