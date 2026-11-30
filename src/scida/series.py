@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -17,13 +18,23 @@ import numpy as np
 from tqdm import tqdm
 
 from scida.discovertypes import CandidateStatus
-from scida.helpers_misc import hash_path, sprint
+from scida.helpers_misc import hash_path, make_serializable, sprint
 from scida.interface import create_datasetclass_with_mixins
 from scida.io import load_metadata
 from scida.misc import map_interface_args, return_cachefile_path
 from scida.registries import dataseries_type_registry
 
 log = logging.getLogger(__name__)
+
+
+def _serialize_metadata_value(value):
+    """Convert NumPy and byte metadata while keeping large arrays out of the cache."""
+    if isinstance(value, np.ndarray) and any(length >= 1000 for length in value.shape):
+        raise ValueError("Series metadata array dimensions must each be less than 1000")
+    converted = make_serializable(value)
+    if converted is value or isinstance(converted, np.generic):
+        raise TypeError(f"Cannot serialize {type(value).__name__} in series metadata")
+    return converted
 
 
 def delay_init(cls):
@@ -135,8 +146,6 @@ class DatasetSeries(object):
         self._metadata = None
         self._metadatafile = return_cachefile_path(os.path.join(self.hash, "data.json"))
         self.lazy = lazy
-        if overwrite_cache and os.path.exists(self._metadatafile):
-            os.remove(self._metadatafile)
         for p in paths:
             if not (isinstance(p, Path)):
                 p = Path(p)
@@ -154,7 +163,7 @@ class DatasetSeries(object):
         gen = map_interface_args(paths, *interface_args, **ikw)
         self.datasets = [dec(datasetclass)(p, *a, **kw) for p, a, kw in gen]
 
-        if self.metadata is None:
+        if overwrite_cache or self.metadata is None:
             log.info("Have not cached this data series. Can take a while.")
             dct = {}
             for i, (path, d) in enumerate(
@@ -461,70 +470,41 @@ class DatasetSeries(object):
         if self._metadata is not None:
             return self._metadata
         fp = self._metadatafile
-        if os.path.exists(fp):
-            md = json.load(open(fp, "r"))
-            ikeys = sorted([int(k) for k in md.keys()])
-            mdnew = {}
-            for ik in ikeys:
-                mdnew[ik] = md[str(ik)]
-            self._metadata = mdnew
-            return self._metadata
-        return None
+        if fp is not None:
+            try:
+                with open(fp, encoding="utf-8") as stream:
+                    self._metadata = self._indexed_metadata(json.load(stream))
+            except FileNotFoundError:
+                pass
+            except ValueError as exc:
+                log.warning("Ignoring invalid series cache %s: %s", fp, exc)
+        return self._metadata
+
+    def _indexed_metadata(self, metadata):
+        """Return one metadata dictionary per snapshot in series order."""
+        if not isinstance(metadata, dict) or len(metadata) != len(self.paths):
+            raise ValueError("Expected one metadata entry per dataset")
+        entries = {}
+        for index in range(len(self.paths)):
+            entry = metadata.get(index, metadata.get(str(index)))
+            if not isinstance(entry, dict):
+                raise ValueError(f"Missing or invalid metadata for dataset {index}")
+            entries[index] = entry
+        return entries
 
     @metadata.setter
     def metadata(self, dct):
-        """
-        Set metadata dictionary for this series, and save to disk.
-        Parameters
-        ----------
-        dct: dict
-            metadata dictionary
-
-        Returns
-        -------
-        None
-
-        """
-
-        class ComplexEncoder(json.JSONEncoder):
-            """
-            JSON encoder that can handle numpy arrays and bytes.
-            """
-
-            def default(self, obj):
-                """
-                Default recipe for encoding objects.
-                Parameters
-                ----------
-                obj: object
-                    object to encode
-
-                Returns
-                -------
-                object
-
-                """
-                if isinstance(obj, np.int64):
-                    return int(obj)
-                if isinstance(obj, np.int32):
-                    return int(obj)
-                if isinstance(obj, np.uint32):
-                    return int(obj)
-                if isinstance(obj, bytes):
-                    return obj.decode("utf-8")
-                if isinstance(obj, np.ndarray):
-                    assert len(obj) < 1000  # do not want large obs here...
-                    return list(obj)
-                try:
-                    return json.JSONEncoder.default(self, obj)
-                except TypeError as e:
-                    log.exception("obj failing json encoding: %s", obj)
-                    raise e
-
-        self._metadata = dct
+        """Replace series metadata and atomically publish its cache if configured."""
+        entries = self._indexed_metadata(dct)
         fp = self._metadatafile
-        if not os.path.exists(fp):
-            json.dump(dct, open(fp, "w"), cls=ComplexEncoder)
+        if fp is not None:
+            # Keep staging on the same filesystem for atomic replacement.
+            with TemporaryDirectory(dir=Path(fp).parent) as staging:
+                staged = Path(staging) / "data.json"
+                with staged.open("w", encoding="utf-8") as stream:
+                    json.dump(entries, stream, default=_serialize_metadata_value)
+                os.replace(staged, fp)
+        self._metadata = entries
 
 
 class DirectoryCatalog(object):
