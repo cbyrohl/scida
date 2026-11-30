@@ -39,7 +39,7 @@ After loading some dataset, you can add custom fields to a given container, here
 ``` py
 import dask.array as da
 ds = load("./snapdir_030")
-array = da.zeros_like(ds.data["PartType0"]["Density"])
+array = da.zeros_like(ds.data["PartType0"]["Density"].magnitude)
 unitregistry = ds.ureg
 ds.data['PartType0']["zerofield"] = array * unitregistry("m")
 ```
@@ -53,7 +53,8 @@ Alternatively, if you have another dataset loaded, you can assign fields from on
 
 ``` py
 ds2 = load("./snapdir_030")
-ds.data['PartType0']["NewDensity"] = ds2.data['PartType0']["Density"]
+density = ds2.data["PartType0"]["Density"].to("g/cm**3")
+ds.data["PartType0"]["NewDensity"] = density.magnitude * ds.ureg("g/cm**3")
 ```
 
 ## What libraries is scida built on?

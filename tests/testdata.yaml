@@ -2,6 +2,8 @@ testdata:
   thor_mcrt/peel:
     types:
       - interface
+  TNG50-1:
+    types: []  # Optional full series for the large-dataset guide.
   TNG50-4:
     types:
       - series

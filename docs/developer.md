@@ -55,8 +55,9 @@ For compatibility checks against archived simulations, set `SCIDA_TESTDATA_PATH`
 directory described by `tests/testdata.yaml` and run `uv run pytest tests/external -rs`.
 The weekly regression workflow runs this tier on a runner with mounted data. Set
 `SCIDA_TESTDATA_SILENT_UNAVAILABLE=FALSE` to list missing dataset cases individually.
-The live download smoke test (`tests/network`) and documentation examples
-(`tests/test_docs.py`) can also be run by passing their path to pytest.
+Run the live download smoke test separately with `uv run pytest tests/network`.
+[Documentation examples](#testing-documentation-examples) run in the integration
+or external suite depending on their data requirements.
 
 ## Contributing code
 
@@ -98,3 +99,27 @@ Please annotate all functions and classes with docstrings accordingly.
 - Keep a real-data regression when a producer's schema, header conventions, or
   published catalog values matter. For a bug first seen on a snapshot, add the
   smallest offline case that would have caught it.
+
+### Testing documentation examples
+
+Run the top-level Markdown examples with
+
+```bash
+uv run pytest tests/integration/test_docs.py tests/external/test_docs.py -rs
+```
+
+The integration tests supply tiny
+local snapshots. The external tests read the archive configured by `SCIDA_TESTDATA_PATH`.
+
+Fenced `py`, `python` and `pycon` blocks on a page run in order in a fresh Python
+process. For console transcripts, the runner executes the prompts, including
+continuation lines. Displayed output can describe a larger dataset than the test
+fixture. Add a Python assertion when a particular result is part of the example.
+
+For an example with a prerequisite, place an HTML comment immediately above its
+opening fence. Blocks on the same page with the same prerequisite run together.
+These groups should include their own imports and setup.
+
+- `<!-- docs-test: data LGal21_snapshot_z3 -->` uses an entry in `tests/testdata.yaml`.
+- `<!-- docs-test: packages matplotlib -->` runs when the listed packages are installed.
+- `<!-- docs-test: manual Submits a SLURM job. -->` records why a block needs a person to run it.
