@@ -139,10 +139,7 @@ def test_load_distinguishes_fields_with_duplicate_stored_dask_names(tmp_path):
 
 def test_load_distinguishes_snapshot_prefixes_in_same_directory(tmp_path, monkeypatch):
     monkeypatch.setitem(get_config(), "nthreads", 1)
-    snapshot = DummyGadgetSnapshotFile()
-    particle_counts = [1, 0, 0, 0, 0, 0]
-    snapshot.create_dummyheader(particle_counts)
-    snapshot.create_dummyfieldcontainer(particle_counts)
+    snapshot = DummyGadgetSnapshotFile(lengths=(1, 0, 0, 0, 0, 0))
     snapshot.header["NumFilesPerSnapshot"] = 2
     snapshot.header["NumPart_Total"] = [2, 0, 0, 0, 0, 0]
 
