@@ -128,11 +128,12 @@ def test_nested_selection_preserves_both_snapshots(tmp_path, fail_recipe):
             raise RuntimeError("failed derived field")
         return data["Masses"] / reference
 
+    # Derived fields are evaluated when first accessed, not during selection.
+    selected = snap.return_data(haloID=1)["PartType0"]
     if fail_recipe:
         with pytest.raises(RuntimeError, match="failed derived field"):
-            snap.return_data(haloID=1)
+            selected["RelativeMass"]
     else:
-        selected = snap.return_data(haloID=1)["PartType0"]
         np.testing.assert_array_equal(
             selected["ParticleIDs"].compute(), np.arange(40, 70)
         )
