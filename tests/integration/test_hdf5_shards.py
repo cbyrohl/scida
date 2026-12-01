@@ -7,13 +7,15 @@ import h5py
 import numpy as np
 import pytest
 
+import scida
 from scida.config import get_config
 from scida.helpers_hdf5 import (
     SOURCE_SHARDS_PATH,
     VIRTUAL_SOURCES_PATH,
     create_mergedhdf5file,
 )
-from scida.io import load
+from scida.io import load, load_metadata
+from scida.io._base import InvalidCacheError
 from scida.misc import return_hdf5cachepath
 
 
@@ -28,6 +30,140 @@ def snapshot_shards(tmp_path, monkeypatch):
         with h5py.File(path, "w") as shard:
             shard["Masses"] = values
     return directory, first, second
+
+
+@pytest.fixture
+def shard_families(tmp_path, monkeypatch):
+    monkeypatch.setitem(get_config(), "nthreads", 1)
+    directory = tmp_path / "run.v2"
+    directory.mkdir()
+    for name, mass in [
+        ("snap.v1.10.hdf5", 10),
+        ("snap.v1.extra.0.hdf5", 99),
+        ("snap.v1.2.hdf5", 2),
+    ]:
+        with h5py.File(directory / name, "w") as shard:
+            shard["Masses"] = [mass]
+    return directory
+
+
+@pytest.mark.integration
+def test_public_load_rejects_ambiguous_shard_families(shard_families):
+    with pytest.raises(ValueError, match="More than one file prefix"):
+        scida.load(shard_families, units=False)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"fileprefix": "snap.v1"}, [2, 10]),
+        ({"fileprefix": None}, [2, 10]),
+        ({"choose_prefix": True}, [2, 10]),
+        ({"fileprefix": "snap.v1.extra"}, [99]),
+    ],
+)
+def test_load_selects_one_shard_family(shard_families, options, expected):
+    fields, _, file, _ = load(shard_families, **options)
+    with file:
+        np.testing.assert_array_equal(fields["Masses"].compute(), expected)
+
+
+@pytest.mark.integration
+def test_cached_selection_does_not_override_other_modes(tmp_path, monkeypatch):
+    monkeypatch.setitem(get_config(), "nthreads", 1)
+    for name, mass in [("a.0.h5", 1), ("b.1.hdf5", 21), ("b.0.hdf5", 20)]:
+        with h5py.File(tmp_path / name, "w") as shard:
+            shard.attrs["family"] = name[0]
+            shard["Masses"] = [mass]
+
+    for options, family, masses in [
+        ({"choose_prefix": True}, "b", [20, 21]),
+        ({"fileprefix": None}, "a", [1]),
+        ({"choose_prefix": True}, "b", [20, 21]),
+    ]:
+        fields, _, cache, _ = load(tmp_path, **options)
+        with cache:
+            np.testing.assert_array_equal(fields["Masses"].compute(), masses)
+        assert load_metadata(tmp_path, **options)["/"]["family"] == family
+    with pytest.raises(ValueError, match="More than one file prefix"):
+        load(tmp_path)
+
+
+@pytest.mark.integration
+def test_same_stem_different_extensions_require_a_choice(tmp_path):
+    for ext, mass in [("hdf5", 1), ("h5", 2)]:
+        with h5py.File(tmp_path / f"snap.0.{ext}", "w") as shard:
+            shard["Masses"] = [mass]
+    with pytest.raises(ValueError, match="More than one file prefix"):
+        load(tmp_path, fileprefix="snap")
+    fields, _, cache, _ = load(tmp_path, choose_prefix=True)
+    with cache:
+        np.testing.assert_array_equal(fields["Masses"].compute(), [2])
+
+
+@pytest.mark.integration
+def test_shard_sidecars_do_not_form_another_family(snapshot_shards):
+    directory, first, second = snapshot_shards
+    (directory / (first.name + ".ewah")).write_bytes(b"index")
+    fields, _, cache, _ = load(directory)
+    with cache:
+        np.testing.assert_array_equal(fields["Masses"].compute(), [1, 2, 3, 11, 12, 13])
+
+
+@pytest.mark.integration
+def test_dotted_family_uses_its_adjacent_cache(shard_families):
+    directory = shard_families
+    adjacent = directory / "snap.v1.hdf5"
+    sources = [directory / f"snap.v1.{index}.hdf5" for index in (2, 10)]
+    create_mergedhdf5file(adjacent, sources, max_workers=1)
+    fields, _, cache, _ = load(directory, choose_prefix=True)
+    with cache:
+        assert pathlib.Path(cache.filename) == adjacent
+        np.testing.assert_array_equal(fields["Masses"].compute(), [2, 10])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("adjacent", [False, True], ids=["managed", "adjacent"])
+def test_rejects_cache_from_mixed_shard_families(shard_families, adjacent):
+    directory = shard_families
+    cache = (
+        directory / "snap.v1.hdf5"
+        if adjacent
+        else return_hdf5cachepath(directory, fileprefix="")
+    )
+    sources = [directory / name for name in ("snap.v1.2.hdf5", "snap.v1.extra.0.hdf5")]
+    create_mergedhdf5file(cache, sources, max_workers=1)
+    with h5py.File(cache, "a") as file:
+        file.attrs["_cachingcomplete"] = True
+    if adjacent:
+        with pytest.raises(InvalidCacheError, match="different shard family"):
+            load(directory, fileprefix="snap.v1")
+    else:
+        with pytest.raises(ValueError, match="More than one file prefix"):
+            load(directory)
+
+
+@pytest.mark.integration
+def test_managed_cache_recovers_from_previously_mixed_inputs(shard_families):
+    directory = shard_families
+    first = directory / "snap.v1.2.hdf5"
+    other = directory / "snap.v1.extra.0.hdf5"
+    for path in (first, directory / "snap.v1.10.hdf5"):
+        with h5py.File(path, "a") as shard:
+            shard.attrs["family"] = 1
+    with h5py.File(other, "a") as shard:
+        shard.attrs["family"] = 2
+    cachepath = return_hdf5cachepath(directory, fileprefix="")
+    create_mergedhdf5file(cachepath, [other, first], virtual=False, max_workers=1)
+    with h5py.File(cachepath, "a") as cache:
+        cache.attrs["_cachingcomplete"] = True
+    other.unlink()
+
+    assert load_metadata(directory)["/"]["family"] == 1
+    fields, _, cache, _ = load(directory)
+    with cache:
+        np.testing.assert_array_equal(fields["Masses"].compute(), [2, 10])
 
 
 @pytest.mark.integration
@@ -226,8 +362,10 @@ def test_ioload_rejects_missing_shards_declared_in_header(
         load(directory, virtualcache=True)
 
 
-def _write_legacy_cache(cache_path, files):
-    create_mergedhdf5file(cache_path, files, max_workers=1)
+def _write_legacy_cache(cache_path, files, nonvirtual_datasets=None):
+    create_mergedhdf5file(
+        cache_path, files, max_workers=1, nonvirtual_datasets=nonvirtual_datasets
+    )
     with h5py.File(cache_path, "a") as cache:
         cache.attrs["_cachingcomplete"] = True
         del cache[SOURCE_SHARDS_PATH]
@@ -338,3 +476,41 @@ def test_ioload_refreshes_legacy_cache_after_declared_shards_arrive(snapshot_sha
     fields, _, cache_file, _ = load(directory)
     with cache_file:
         np.testing.assert_array_equal(fields["Masses"].compute(), [1, 2, 3, 11, 12, 13])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("load_directory", [False, True], ids=["direct", "adjacent"])
+@pytest.mark.parametrize("copied_field", [False, True], ids=["virtual", "mixed"])
+def test_ioload_rejects_stale_caller_supplied_legacy_cache(
+    snapshot_shards, load_directory, copied_field
+):
+    directory, first, second = snapshot_shards
+    for path, ids in ((first, [4, 5, 6]), (second, [14, 15, 16])):
+        with h5py.File(path, "a") as shard:
+            shard.create_group("Header").attrs["NumFilesPerSnapshot"] = 2
+            if copied_field:
+                shard["ParticleIDs"] = ids
+                if path == second:
+                    del shard["Masses"]
+    cache_path = directory / "snap_000.hdf5"
+    copied = ["ParticleIDs"] if copied_field else None
+    _write_legacy_cache(cache_path, [first], nonvirtual_datasets=copied)
+    input_path = directory if load_directory else cache_path
+    stale_bytes = cache_path.read_bytes()
+
+    with pytest.raises(InvalidCacheError, match="Stale legacy HDF5 cache"):
+        load(input_path)
+    assert cache_path.read_bytes() == stale_bytes
+
+    _write_legacy_cache(cache_path, [first, second], nonvirtual_datasets=copied)
+    fields, _, cache_file, _ = load(input_path)
+    with cache_file:
+        if copied_field:
+            np.testing.assert_array_equal(fields["Masses"].compute(), [1, 2, 3])
+            np.testing.assert_array_equal(
+                fields["ParticleIDs"].compute(), [4, 5, 6, 14, 15, 16]
+            )
+        else:
+            np.testing.assert_array_equal(
+                fields["Masses"].compute(), [1, 2, 3, 11, 12, 13]
+            )
