@@ -1,5 +1,4 @@
 import pathlib
-import time
 
 import numpy as np
 import pytest
@@ -8,7 +7,6 @@ from astropy.cosmology import FlatLambdaCDM
 from scida import load
 from scida.convenience import load as convenience_load
 from scida.customs.gadgetstyle.dataset import GadgetStyleSnapshot
-from scida.interface import BaseDataset
 from scida.io import ChunkedHDF5Loader
 from tests.testdata_properties import require_testdata, require_testdata_path
 
@@ -34,15 +32,30 @@ def test_interface_loadmetadata(testdatapath):
 
 @pytest.mark.external
 @require_testdata_path("interface", only=["TNG50-4_snapshot"])
-def test_snapshot_load_usecache(testdatapath):
-    tstart = time.process_time()
-    snp = GadgetStyleSnapshot(testdatapath)
-    dt0 = time.process_time() - tstart
-    tstart = time.process_time()
-    snp = GadgetStyleSnapshot(testdatapath)
-    dt1 = time.process_time() - tstart
-    assert 4 * dt1 < dt0
-    assert snp.file is not None
+def test_snapshot_load_usecache(testdatapath, cachedir, monkeypatch):
+    """A second load reuses the virtual HDF5 cache instead of rebuilding it."""
+    import scida.io._base as io_base
+
+    builds = []
+    create = io_base.create_mergedhdf5file
+
+    def record_build(*args, **kwargs):
+        builds.append(args[0])
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(io_base, "create_mergedhdf5file", record_build)
+    first = GadgetStyleSnapshot(testdatapath)
+    assert len(builds) == 1
+    cachefile = first.file.filename
+    first.file.close()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("cache was rebuilt instead of reused")
+
+    monkeypatch.setattr(io_base, "create_mergedhdf5file", fail)
+    second = GadgetStyleSnapshot(testdatapath)
+    assert second.file is not None
+    assert second.file.filename == cachefile
 
 
 @pytest.mark.external
@@ -102,8 +115,13 @@ def test_areposnapshot_load_withcatalog(testdata_illustrissnapshot_withcatalog):
     if snp.redshift >= 20.0:
         return
     parttypes = {
-        "PartType0", "PartType1", "PartType3", "PartType4", "PartType5",
-        "Group", "Subhalo",
+        "PartType0",
+        "PartType1",
+        "PartType3",
+        "PartType4",
+        "PartType5",
+        "Group",
+        "Subhalo",
     }
     overlap = set(snp.data.keys()) & parttypes
     assert len(overlap) == 7
