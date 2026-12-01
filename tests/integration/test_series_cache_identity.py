@@ -86,6 +86,25 @@ def test_symlinked_member_keeps_sibling_catalog(tmp_path_factory):
     assert "Group" in snap.data
 
 
+@pytest.mark.parametrize("as_path", [False, True])
+def test_relative_parent_traversal_through_symlink(tmp_path, monkeypatch, as_path):
+    # link -> real/child, so link/../data.hdf5 is real/data.hdf5, not ./data.hdf5.
+    (tmp_path / "real" / "child").mkdir(parents=True)
+    write_snapshot(tmp_path / "real" / "data.hdf5", time=2)
+    write_snapshot(tmp_path / "data.hdf5", time=9)
+    (tmp_path / "link").symlink_to(
+        tmp_path / "real" / "child", target_is_directory=True
+    )
+    monkeypatch.chdir(tmp_path)
+    member = "link/../data.hdf5"
+
+    series = DatasetSeries(
+        [Path(member) if as_path else member], datasetclass=GadgetStyleSnapshot
+    )
+    assert [entry["time"] for entry in series.metadata.values()] == [2]
+    assert series[0].header["Time"] == 2
+
+
 def test_ordered_members_and_path_boundaries(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     # The one-member series has the same concatenated absolute path string as [a, b].

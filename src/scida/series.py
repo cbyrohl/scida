@@ -131,8 +131,14 @@ class DatasetSeries(object):
         """
         # Bind relative paths now so delayed reads use the same files as the cache.
         # Keep symlinks: datasets locate sibling files, such as catalogs, by path.
+        # Do not normalize: "link/../x" must still resolve ".." after the symlink.
+        cwd = os.getcwd()
         self.paths = [
-            Path(os.path.abspath(p)) if isinstance(p, Path) else os.path.abspath(p)
+            (
+                p
+                if os.path.isabs(p)
+                else (Path(cwd) / p if isinstance(p, Path) else os.path.join(cwd, p))
+            )
             for p in paths
         ]
         self.names = names
