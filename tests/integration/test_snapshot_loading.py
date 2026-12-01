@@ -1,3 +1,4 @@
+import dask
 import h5py
 import numpy as np
 import pytest
@@ -24,6 +25,29 @@ def test_load_honors_chunksize(tmp_path, extension):
 
     assert dataset.data["values"].chunks == ((5, 5, 5, 5),)
     np.testing.assert_array_equal(dataset.data["values"].compute(), values)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("extension", ["hdf5", "zarr"])
+def test_different_chunksizes_of_same_file_compute_together(tmp_path, extension):
+    """Arrays of one file loaded with different chunk sizes must not share tasks."""
+    path = tmp_path / f"dataset.{extension}"
+    values = np.arange(20)
+    if extension == "hdf5":
+        with h5py.File(path, "w") as source:
+            source["values"] = values
+    else:
+        zarr.open_group(str(path), mode="w")["values"] = values
+
+    a = load(path, units=False, chunksize=5).data["values"]
+    b = load(path, units=False, chunksize=10).data["values"]
+
+    assert a.chunks == ((5, 5, 5, 5),) and b.chunks == ((10, 10),)
+    assert a.name != b.name
+    head_a, head_b = dask.compute(a[:5], b[:10])
+    np.testing.assert_array_equal(head_a, values[:5])
+    np.testing.assert_array_equal(head_b, values[:10])
+    np.testing.assert_array_equal((a + b).compute(), 2 * values)
 
 
 @pytest.fixture
