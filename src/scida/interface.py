@@ -8,6 +8,9 @@ import abc
 import hashlib
 import logging
 import os
+import shutil
+import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -41,6 +44,64 @@ def _selection_scope(dataset, data):
         yield
     finally:
         _selection_data.reset(token)
+
+
+def _is_zarr_store(path: Path) -> bool:
+    return (path / ".zgroup").exists() or (path / ".zarray").exists()
+
+
+def _can_replace_zarr_directory(path: Path) -> bool:
+    return _is_zarr_store(path) or not any(path.iterdir())
+
+
+@contextmanager
+def _zarr_save_path(destination: Path, overwrite: bool) -> Iterator[Path]:
+    """Publish a completed directory store and restore the previous one on failure."""
+    if not overwrite:
+        yield destination
+        return
+
+    if destination.is_symlink():
+        raise OSError(f"Cannot overwrite a symlinked Zarr destination: {destination}")
+    previous_stat = None
+    if destination.exists():
+        if not destination.is_dir():
+            raise zarr.errors.FSPathExistNotDir(str(destination))
+        previous_stat = destination.lstat()
+        if not _can_replace_zarr_directory(destination):
+            raise ValueError(
+                f"Directory '{destination}' exists and is not a zarr group. "
+                "Refusing to overwrite for safety."
+            )
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".scida-save-", dir=destination.parent))
+    staged = work / "new"
+    backup = work / "previous"
+    try:
+        yield staged
+        if previous_stat is not None:
+            destination.rename(backup)
+            same_directory = os.path.samestat(previous_stat, backup.lstat())
+            if not same_directory or not _can_replace_zarr_directory(backup):
+                raise FileExistsError(f"Destination changed during save: {destination}")
+        staged.rename(destination)
+    except BaseException:
+        if os.path.lexists(backup):
+            try:
+                backup.rename(destination)
+            except OSError as error:
+                raise OSError(
+                    f"Could not restore {destination}. Previous store saved at {backup}"
+                ) from error
+        raise
+    else:
+        if previous_stat is not None:
+            shutil.rmtree(backup)
+    finally:
+        # Keep the previous store available if restoring it also failed.
+        if not os.path.lexists(backup):
+            shutil.rmtree(work)
 
 
 class MixinMeta(type):
@@ -303,7 +364,7 @@ class BaseDataset(metaclass=MixinMeta):
 
     def save(
         self,
-        fname: str,
+        fname: str | Path,
         fields: (
             str | dict[str, list[str] | dict[str, da.Array]] | FieldContainer
         ) = "all",
@@ -323,7 +384,9 @@ class BaseDataset(metaclass=MixinMeta):
         fields: str or dict
             dictionary of dask arrays to save. If equal to 'all', save all fields in current dataset.
         overwrite
-            overwrite existing file
+            Write the replacement to a temporary sibling before publishing it.
+            Existing groups and arrays inside the source Zarr store are protected
+            from overwrite.
         zarr_kwargs
             optional arguments to pass to zarr
         cast_uints
@@ -333,12 +396,6 @@ class BaseDataset(metaclass=MixinMeta):
         -------
         None
         """
-        # We use zarr, as this way we have support to directly write into the file by the workers
-        # (rather than passing back the data chunk over the scheduler to the interface)
-        # Also, this way we can leverage new features, such as a large variety of compression methods.
-        # cast_uints: if true, we cast uints to ints; needed for some compressions (particularly zfp)
-        if zarr_kwargs is None:
-            zarr_kwargs = {}
         source_store = getattr(getattr(self, "file", None), "store", None)
         if isinstance(source_store, zarr.DirectoryStore):
             source = Path(source_store.path).resolve()
@@ -349,19 +406,37 @@ class BaseDataset(metaclass=MixinMeta):
                 raise ValueError(
                     "Cannot overwrite a directory containing the source Zarr store."
                 )
-        if overwrite and os.path.exists(fname):
-            if os.path.isdir(fname) and len(os.listdir(fname)) > 0:
-                # check if it is a zarr group/array
-                is_zarr = os.path.exists(os.path.join(fname, ".zgroup"))
-                is_zarr |= os.path.exists(os.path.join(fname, ".zarray"))
-                if not is_zarr:
-                    raise ValueError(
-                        f"Directory '{fname}' exists and is not a zarr group. "
-                        "Refusing to overwrite for safety."
-                    )
-        store = zarr.DirectoryStore(fname, **zarr_kwargs)
-        root = zarr.group(store, overwrite=overwrite)
+            if (
+                overwrite
+                and destination.is_relative_to(source)
+                and _is_zarr_store(destination)
+            ):
+                raise ValueError(
+                    "Cannot overwrite a group or array inside the source Zarr store."
+                )
+        if isinstance(fields, str):
+            if fields != "all":
+                raise ValueError("Invalid field specifier.")
+            fields = {p: self.data[p].keys() for p in self.data}
+        elif not isinstance(fields, dict):
+            raise ValueError("Invalid type for fields.")
+        selected = {
+            p: spec if isinstance(spec, dict) else {k: self.data[p][k] for k in spec}
+            for p, spec in fields.items()
+        }
 
+        with _zarr_save_path(Path(fname).absolute(), overwrite) as output:
+            store = zarr.DirectoryStore(str(output), **(zarr_kwargs or {}))
+            root = zarr.group(store, overwrite=overwrite)
+            self._write_zarr(root, selected, cast_uints, extra_attrs)
+
+    def _write_zarr(
+        self,
+        root: zarr.Group,
+        selected: dict[str, dict[str, Any]],
+        cast_uints: bool,
+        extra_attrs: dict[str, Any] | None,
+    ) -> None:
         # Metadata
         defaultattributes = ["Config", "Header", "Parameters"]
         for dctname in defaultattributes:
@@ -377,28 +452,9 @@ class BaseDataset(metaclass=MixinMeta):
         # Data
         tasks = []
         units_to_save = {}
-        ptypes = self.data.keys()
-        if isinstance(fields, dict):
-            ptypes = fields.keys()
-        elif isinstance(fields, str):
-            if not fields == "all":
-                raise ValueError("Invalid field specifier.")
-        else:
-            raise ValueError("Invalid type for fields.")
-        for p in ptypes:
+        for p, arrays in selected.items():
             root.create_group(p)
-            if fields == "all":
-                fieldkeys = self.data[p]
-            else:
-                if isinstance(fields[p], dict):
-                    fieldkeys = fields[p].keys()
-                else:
-                    fieldkeys = fields[p]
-            for k in fieldkeys:
-                if not isinstance(fields, str) and isinstance(fields[p], dict):
-                    arr = fields[p][k]
-                else:
-                    arr = self.data[p][k]
+            for k, arr in arrays.items():
                 if hasattr(arr, "magnitude"):  # if we have units, remove those here
                     units_to_save[(p, k)] = str(arr.units)
                     arr = arr.magnitude
@@ -411,7 +467,7 @@ class BaseDataset(metaclass=MixinMeta):
                     elif arr.dtype == np.uint32:
                         arr = arr.astype(np.int32)
                 task = da.to_zarr(
-                    arr, os.path.join(fname, p, k), overwrite=True, compute=False
+                    arr, root.store, component=f"{p}/{k}", overwrite=True, compute=False
                 )
                 tasks.append(task)
         dask.compute(tasks)
