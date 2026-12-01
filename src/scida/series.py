@@ -11,8 +11,6 @@ import os
 from pathlib import Path
 from typing import Any
 
-log = logging.getLogger(__name__)
-
 import numpy as np
 
 # tqdm.auto does not consistently give jupyter support to all users
@@ -145,7 +143,11 @@ class DatasetSeries(object):
         )
         self._metadatafile = self._metadatafile_user
         self.lazy = lazy
-        if overwrite_cache and self._metadatafile and os.path.exists(self._metadatafile):
+        if (
+            overwrite_cache
+            and self._metadatafile
+            and os.path.exists(self._metadatafile)
+        ):
             os.remove(self._metadatafile)
 
         # If no user cache, check dataset-local pre-cache (read-only)
@@ -484,27 +486,28 @@ class DatasetSeries(object):
             return self._metadata
         fp = self._metadatafile
         if fp is not None and os.path.exists(fp):
-            with open(fp, "r") as fh:
-                md = json.load(fh)
-            cache_version = md.pop("_cache_format_version", None)
-            if cache_version != CACHE_FORMAT_VERSION:
-                log.warning("Series cache version mismatch, will recreate.")
-                # Reset to user cache path so the setter writes there.
-                # Only delete the stale file if it *is* the user cache.
+            try:
+                with open(fp, "r") as fh:
+                    md = json.load(fh)
+                if (
+                    not isinstance(md, dict)
+                    or md.pop("_cache_format_version", None) != CACHE_FORMAT_VERSION
+                ):
+                    raise ValueError("unsupported series cache format")
+                if md.keys() != {str(i) for i in range(len(self.paths))} or not all(
+                    isinstance(entry, dict) for entry in md.values()
+                ):
+                    raise ValueError("incomplete series metadata")
+            except (OSError, ValueError) as exc:
+                log.warning("Ignoring invalid series cache %s: %s", fp, exc)
                 if fp == self._metadatafile_user:
                     try:
                         os.remove(fp)
                     except OSError:
                         pass
-                else:
-                    # Pre-cache: never delete; just fall back to user path.
-                    self._metadatafile = self._metadatafile_user
+                self._metadatafile = self._metadatafile_user
                 return None
-            ikeys = sorted([int(k) for k in md.keys()])
-            mdnew = {}
-            for ik in ikeys:
-                mdnew[ik] = md[str(ik)]
-            self._metadata = mdnew
+            self._metadata = {i: md[str(i)] for i in range(len(self.paths))}
             return self._metadata
         return None
 
