@@ -37,3 +37,12 @@ For example, cosmological simulations usually have information about their redsh
 >>> snp.header["Redshift"]
 2.0020281392528516
 ```
+
+Series metadata is cached for the ordered list of resolved snapshot paths and
+the dataset class, including its mixins. Opening the same series through a
+relative path or a symlink reuses its metadata. Reordering the snapshots,
+selecting a subset, or using a different dataset class gets a separate cache.
+The cache key is versioned. The first load after upgrading rebuilds series
+metadata saved under an older key. If you edit a snapshot in place or change
+the metadata cleaner under the same class name, use `overwrite_cache=True`
+when constructing a `DatasetSeries` to refresh its metadata.
