@@ -94,7 +94,7 @@ def walk_group(obj, tree, get_attrs=False, scalar_to_attr=True):
     elif isinstance(obj, (h5py.Group, zarr.Group)):
         tree["groups"].append(obj.name)  # continue the walk
         for o in obj.values():
-            walk_group(o, tree, get_attrs=get_attrs)
+            walk_group(o, tree, get_attrs=get_attrs, scalar_to_attr=scalar_to_attr)
 
 
 def walk_zarrfile(fn, tree, get_attrs=True):
@@ -296,12 +296,11 @@ def create_mergedhdf5file(
             data=[os.fsencode(files[i]) for i in sorted(virtual_source_indices)],
             dtype=h5py.string_dtype(),
         )
-        if virtual_source_indices:
-            hf.create_dataset(
-                SOURCE_SHARDS_PATH,
-                data=[os.fsencode(os.path.abspath(path)) for path in files],
-                dtype=h5py.string_dtype(),
-            )
+        hf.create_dataset(
+            SOURCE_SHARDS_PATH,
+            data=[os.fsencode(os.path.abspath(path)) for path in files],
+            dtype=h5py.string_dtype(),
+        )
 
         # write the attributes
         # find attributes that change across data sets

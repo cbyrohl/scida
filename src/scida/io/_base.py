@@ -236,6 +236,7 @@ class HDF5Loader(Loader):
         """
         self.location = self.path
         kwargs.pop("nonvirtual_datasets", None)
+        kwargs.pop("choose_prefix", None)
         self.file = h5py.File(self.location, "r")
         try:
             data, metadata = load_datadict_old(
@@ -404,19 +405,19 @@ class ChunkedHDF5Loader(Loader):
         dict
             Dictionary of attributes.
         """
-        cachefp = return_hdf5cachepath(self.path, fileprefix=fileprefix)
-        if cachefp is not None and os.path.isfile(cachefp) and use_cachefile:
-            path = cachefp
-        else:
-            # get data from first file in list
-            paths = self.get_chunkedfiles(
-                fileprefix, choose_prefix=kwargs.get("choose_prefix", False)
-            )
-            if len(paths) == 0:
-                raise ValueError("No files for prefix '%s' found." % fileprefix)
-            path = paths[0]
+        paths, cache_prefix = self._resolve_shards(
+            fileprefix, kwargs.get("choose_prefix", False)
+        )
+        cachefp = return_hdf5cachepath(self.path, fileprefix=cache_prefix)
         tree: dict[str, Any] = {}
-        walk_hdf5file(path, tree)
+        if cachefp is not None and os.path.isfile(cachefp) and use_cachefile:
+            with h5py.File(cachefp, "r") as cache:
+                if len(_recorded_families(cache)) < 2:
+                    walk_group(cache, tree, get_attrs=True)
+                    return tree["attrs"]
+        if not paths:
+            raise ValueError("No files for prefix '%s' found." % fileprefix)
+        walk_hdf5file(paths[0], tree)
         return tree["attrs"]
 
     def load(
@@ -455,7 +456,8 @@ class ChunkedHDF5Loader(Loader):
             Tuple of data and metadata.
 
         """
-        cachefp = return_hdf5cachepath(self.path, fileprefix=fileprefix)
+        selected_files, cache_prefix = self._resolve_shards(fileprefix, choose_prefix)
+        cachefp = return_hdf5cachepath(self.path, fileprefix=cache_prefix)
         # three cases we need to cache:
         create = False
         if cachefp is None:
@@ -473,7 +475,8 @@ class ChunkedHDF5Loader(Loader):
         if create:
             print_cachefile_creation = kwargs.get("print_cachefile_creation", True)
             self.create_cachefile(
-                fileprefix=fileprefix,
+                fileprefix=cache_prefix,
+                files=selected_files,
                 virtualcache=virtualcache,
                 nonvirtual_datasets=nonvirtual_datasets,
                 verbose=print_cachefile_creation,
@@ -490,7 +493,7 @@ class ChunkedHDF5Loader(Loader):
             )
         except InvalidCacheError as exc:
             # if we get an error, we try to create a new cache file (once)
-            files = None
+            files = selected_files
             if isinstance(exc, _StaleVirtualCacheError):
                 log.info("New HDF5 shards found, rebuilding the virtual cache.")
                 files = exc.files
@@ -500,7 +503,7 @@ class ChunkedHDF5Loader(Loader):
             else:
                 log.info("Invalid cache file, attempting to create new one.")
             self.create_cachefile(
-                fileprefix=fileprefix,
+                fileprefix=cache_prefix,
                 virtualcache=virtualcache,
                 choose_prefix=choose_prefix,
                 nonvirtual_datasets=nonvirtual_datasets,
@@ -510,6 +513,29 @@ class ChunkedHDF5Loader(Loader):
                 self.location, token=token, chunksize=chunksize, **kwargs
             )
         return data, metadata
+
+    def _resolve_shards(self, fileprefix, choose_prefix):
+        filenames = self._directory_files.get(os.path.abspath(self.path))
+        if filenames is None:
+            filenames = _list_directory_files(self.path)
+        families = _shard_families(filenames, fileprefix)
+        cache_prefix = fileprefix
+        try:
+            family = _select_family(families, self.path, fileprefix, choose_prefix)
+        except ValueError:
+            # A managed cache can predate the arrival of an unrelated family.
+            cache = return_hdf5cachepath(self.path, fileprefix=fileprefix)
+            recorded = _cached_shard_families(cache)
+            if len(recorded) != 1 or not recorded.issubset(families):
+                raise
+            family = recorded.pop()
+        else:
+            if len(families) > 1:
+                # A first/largest/explicit choice must not populate the default cache.
+                cache_prefix = os.path.join(".scida-families", ".".join(family))
+
+        paths = _family_files(self.path, families[family]) if family else []
+        return paths, cache_prefix
 
     def get_chunkedfiles(
         self, fileprefix: str | None = "", choose_prefix=False
@@ -569,9 +595,9 @@ class ChunkedHDF5Loader(Loader):
             print_msg = config.get("print_cachefile_creation", True)
         if print_msg:
             log.info("Creating cache file, this may take a while...")
-        cachefp = return_hdf5cachepath(self.path, fileprefix=fileprefix)
         if files is None:
-            files = self.get_chunkedfiles(fileprefix, choose_prefix=choose_prefix)
+            files, fileprefix = self._resolve_shards(fileprefix, choose_prefix)
+        cachefp = return_hdf5cachepath(self.path, fileprefix=fileprefix)
         files = [os.path.abspath(path) for path in files]
         if not files:
             raise FileNotFoundError(f"No HDF5 shards found in {self.path}.")
@@ -842,17 +868,19 @@ def _check_virtual_sources(
         sources = file[VIRTUAL_SOURCES_PATH][:]
     elif "_chunks" in file:
         # Legacy scida caches have no manifest. A field can exist in only some shards.
-        sources = set()
-        for fieldpath, _, _ in datasets:
-            dataset = file[fieldpath]
-            if dataset.is_virtual:
-                layout = dataset.id.get_create_plist()
-                sources.update(
-                    layout.get_virtual_filename(i)
-                    for i in range(layout.get_virtual_count())
-                )
+        sources = _legacy_virtual_sources(file)
     else:
         return
+
+    refresh = watch_source_directory is not None
+    if refresh:
+        original = (
+            file[SOURCE_SHARDS_PATH][:] if SOURCE_SHARDS_PATH in file else sources
+        )
+        if len(_source_families(original)) > 1:
+            raise InvalidCacheError(
+                f"Managed cache {file.filename} contains multiple shard families."
+            )
 
     available = {}
     cache_directory = os.path.dirname(os.path.abspath(file.filename))
@@ -890,12 +918,11 @@ def _check_virtual_sources(
     if not source_paths:
         return
 
-    refresh = watch_source_directory is not None
     declared = None
     if SOURCE_SHARDS_PATH in file:
         if not refresh:
             return
-        source_paths = {os.fsdecode(path) for path in file[SOURCE_SHARDS_PATH][:]}
+        source_paths = {os.fsdecode(path) for path in original}
     elif isinstance(header, dict):
         # Legacy virtual mappings can omit shards that contributed only copied data.
         declared = _snapshot_shard_count_attr(header)
@@ -912,18 +939,87 @@ def _check_virtual_sources(
         # A relative VDS source may have resolved outside the cache directory.
         filenames = _list_directory_files(directory)
     files = _find_added_shards(directory, filenames, source_paths, declared, refresh)
-    if files is not None:
+    if files is None:
+        return
+    if refresh:
         copied_fields = [path for path, _, _ in datasets if not file[path].is_virtual]
         raise _StaleVirtualCacheError(files, copied_fields)
+    # Unmapped shards can already be represented by copied fields in a legacy cache.
+    if not _legacy_cache_has_all_rows(datasets, files):
+        raise InvalidCacheError(
+            f"Stale legacy HDF5 cache {file.filename!r}: cached field lengths "
+            "do not match the source shards. Rebuild the cache from the source shards."
+        )
 
 
-def _numbered_shard(filename):
+def _legacy_cache_has_all_rows(datasets, files):
+    cached_rows = {
+        path: shape[0]
+        for path, shape, _ in datasets
+        if shape and not path.lstrip("/").startswith("_chunks")
+    }
+    source_rows: dict[str, int] = {}
+    for filename in files:
+        tree: dict[str, Any] = {}
+        with h5py.File(filename, "r") as shard:
+            walk_group(shard, tree, scalar_to_attr=False)
+        for path, shape, _ in tree["datasets"]:
+            if shape and not path.lstrip("/").startswith("_chunks"):
+                source_rows[path] = source_rows.get(path, 0) + shape[0]
+
+    return source_rows == cached_rows
+
+
+def _numbered_shard(filename, *, hdf5_only=True):
     parts = os.path.basename(filename).rsplit(".", 2)
     if len(parts) == 3 and parts[1].isascii() and parts[1].isdigit():
         stem, index, extension = parts
-        if extension in ("hdf5", "h5"):
+        if not hdf5_only or extension in ("hdf5", "h5"):
             return (stem, extension), int(index)
     return None
+
+
+def _legacy_virtual_sources(file):
+    sources = set()
+
+    def collect(name, obj):
+        if isinstance(obj, h5py.Dataset) and obj.is_virtual:
+            layout = obj.id.get_create_plist()
+            sources.update(
+                layout.get_virtual_filename(i)
+                for i in range(layout.get_virtual_count())
+            )
+
+    file.visititems(collect)
+    return sources
+
+
+def _source_families(sources):
+    return {
+        shard[0]
+        for source in sources
+        if (shard := _numbered_shard(os.fsdecode(source))) is not None
+    }
+
+
+def _recorded_families(cache):
+    if SOURCE_SHARDS_PATH in cache:
+        return _source_families(cache[SOURCE_SHARDS_PATH][:])
+    if VIRTUAL_SOURCES_PATH in cache:
+        return _source_families(cache[VIRTUAL_SOURCES_PATH][:])
+    if "_chunks" in cache:
+        return _source_families(_legacy_virtual_sources(cache))
+    return set()
+
+
+def _cached_shard_families(path):
+    if path is None or not os.path.isfile(path):
+        return set()
+    try:
+        with h5py.File(path, "r") as cache:
+            return _recorded_families(cache)
+    except OSError:
+        return set()
 
 
 def _find_added_shards(directory, filenames, original_paths, declared, refresh):
@@ -950,7 +1046,9 @@ def _find_added_shards(directory, filenames, original_paths, declared, refresh):
             or len({index for index in indices if index < expected}) != expected
         ):
             raise _incomplete_snapshot(family, expected, indices)
-    if refresh and original_paths < {path for _, path in current}:
+    if (refresh or expected is not None) and original_paths < {
+        path for _, path in current
+    }:
         return [path for _, path in sorted(current)]
     return None
 
@@ -1126,15 +1224,20 @@ def _cachefile_available_in_path(
 
     """
     try:
-        chnkfiles = _get_chunkedfiles(path, fileprefix=fileprefix, filenames=filenames)
+        chnkfiles = _get_chunkedfiles(
+            path,
+            fileprefix=fileprefix,
+            filenames=filenames,
+            choose_prefix=kwargs.get("choose_prefix", False),
+        )
     except ValueError:
         return False
     if len(chnkfiles) == 0:
         return False
     fn = chnkfiles[0]
     p = pathlib.Path(fn)
-    s = p.name.split(".")
-    if len(s) == 2 and len(chnkfiles) == 1 and p.suffix in (".hdf5", ".h5"):
+    shard = _numbered_shard(p)
+    if shard is None and len(chnkfiles) == 1 and p.suffix in (".hdf5", ".h5"):
         # An adjacent merged cache may be all that is left of this snapshot.
         try:
             with h5py.File(p, "r") as hf:
@@ -1142,11 +1245,16 @@ def _cachefile_available_in_path(
                     return str(p)
         except OSError:
             return False
-    if len(s) != 3:  # format "PREFIX.NMBR.HDF5"
+    if shard is None:
         return False
-    name_new = s[0] + "." + s[2]
-    pnew = p.parent / name_new
-    if pnew.exists():
+    (stem, extension), _ = shard
+    pnew = p.parent / f"{stem}.{extension}"
+    if pnew.is_file():
+        recorded = _cached_shard_families(pnew)
+        if recorded and recorded != {(stem, extension)}:
+            raise InvalidCacheError(
+                f"Adjacent cache {pnew} references a different shard family."
+            )
         return str(pnew)
     return False
 
@@ -1255,54 +1363,58 @@ def _get_chunkedfiles(
 
     if filenames is None:
         filenames = _list_directory_files(path)
-    files = [
-        join(path, filename)
-        for filename in filenames
-        if not filename.startswith((".", "bak"))
-        and not filename.endswith(("~", ".bak", ".swp"))
-        and (fileprefix is None or filename.startswith(fileprefix))
-    ]
+    families = _shard_families(filenames, fileprefix)
+    family = _select_family(families, path, fileprefix, choose_prefix)
+    if family is None:
+        return []
+    return _family_files(path, families[family])
 
-    files = np.array(files)
-    prfxs = sorted([f.split(".")[0] for f in files])
-    if fileprefix is None:
-        if len(prfxs) == 0:
-            # warn if no files found
-            msg = "No files found in directory '%s' for prefix '%s'" % (
-                path,
-                fileprefix,
-            )
-            raise ValueError(msg)
-        prfx = prfxs[0]
-        prfxs = [prfx]
-        files = np.array([f for f in files if f.startswith(prfx)])
-    if len(set(prfxs)) > 1:
-        if choose_prefix:
-            # choose prefix that occurs more often
-            prfx = max(set(prfxs), key=prfxs.count)
-            files = np.array([f for f in files if f.startswith(prfx)])
+
+def _shard_families(filenames, fileprefix):
+    families = {}
+    for name in filenames:
+        if name.startswith((".", "bak")) or name.endswith(("~", ".bak", ".swp")):
+            continue
+        if fileprefix is not None and not name.startswith(fileprefix):
+            continue
+        shard = _numbered_shard(name, hdf5_only=False)
+        if shard is None:
+            stem, suffix = os.path.splitext(name)
+            if stem.endswith((".hdf5", ".h5")) and suffix not in (".hdf5", ".h5"):
+                continue  # Sidecar such as snap_099.0.hdf5.ewah.
+            family, index = (stem, suffix.lstrip(".")), -1
         else:
-            # print("Available prefixes:", set(prfxs))
-            msg = (
-                "More than one file prefix in directory '%s', specify 'fileprefix'."
-                % path
-            )
-            raise ValueError(msg)
-    # determine numbers where possible
-    numbers = []
-    files_numbered = []
-    for f in files:
-        try:
-            numbers.append(
-                int(f.split(".")[-2])
-            )  # first check that we have the format prefix_SNAPID.CHUNKID.FORMAT
-            files_numbered.append(f)
-        except ValueError:
-            # if this fails, we might have the format prefix.SNAPID.FORMAT in a single file (otherwise ignore file)
-            if len(files) == 1:
-                numbers.append(0)
-                files_numbered.append(f)
-    sortidx = np.argsort(numbers)
-    files_numbered = np.array(files_numbered)
-    files = files_numbered[sortidx]
-    return files
+            family, index = shard
+        families.setdefault(family, []).append((index, name))
+    return families
+
+
+def _select_family(families, path, fileprefix, choose_prefix):
+    if not families:
+        return None
+    candidates = sorted(families)
+    if fileprefix is None:
+        return candidates[0]
+    exact = [family for family in candidates if family[0] == fileprefix]
+    if exact:
+        candidates = exact
+    if len(candidates) == 1:
+        return candidates[0]
+    if choose_prefix:
+        # Sort first so equal-sized families have a stable tie-break.
+        return max(
+            candidates,
+            key=lambda family: max(1, sum(i >= 0 for i, _ in families[family])),
+        )
+    raise ValueError(
+        f"More than one file prefix in directory '{path}', specify 'fileprefix'."
+    )
+
+
+def _family_files(path, members):
+    # A merged file beside numbered shards is handled separately as an adjacent cache.
+    return [
+        join(path, name)
+        for index, name in sorted(members)
+        if index >= 0 or len(members) == 1
+    ]
