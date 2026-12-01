@@ -179,16 +179,6 @@ def get_testdata_params_ids(
     return params, ids
 
 
-def get_params(datatype, **kwargs):
-    params, _ = get_testdata_params_ids(datatype, **kwargs)
-    return params
-
-
-def get_ids(datatype, **kwargs):
-    _, ids = get_testdata_params_ids(datatype, **kwargs)
-    return ids
-
-
 def require_testdata(
     name, scope="function", only=None, specific=True, nmax=None, **kwargs
 ):
@@ -214,8 +204,7 @@ def require_testdata(
     fixturename = "testdata"
     if specific:
         fixturename += "_" + name
-    params = get_params(name, only=only, **kwargs)
-    ids = get_ids(name, only=only, **kwargs)
+    params, ids = get_testdata_params_ids(name, only=only, **kwargs)
     if isinstance(nmax, int):
         params = params[:nmax]
         ids = ids[:nmax]
@@ -238,9 +227,10 @@ def require_testdata_path(
     fixturename = "testdatapath"
     if specific:
         fixturename += "_" + name
+    params, ids = get_testdata_params_ids(name, only=only, **kwargs)
     return pytest.mark.parametrize(
         fixturename,
-        get_params(name, only=only),
-        ids=get_ids(name, only=only),
+        params,
+        ids=ids,
         scope=scope,
     )

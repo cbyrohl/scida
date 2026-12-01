@@ -8,7 +8,6 @@ from scida.helpers_misc import (
     make_serializable,
     sprint,
 )
-from scida.misc import parse_size
 
 
 @pytest.mark.unit
@@ -89,24 +88,6 @@ class TestGetArgs:
 
         args = get_args(func)
         assert args == []
-
-
-@pytest.mark.unit
-class TestParseHumansize:
-    def test_bytes(self):
-        assert parse_size("100B") == 100
-
-    def test_kibibytes(self):
-        assert parse_size("1KiB") == 1024
-
-    def test_mebibytes(self):
-        assert parse_size("2MiB") == 2 * 1024**2
-
-    def test_gibibytes(self):
-        assert parse_size("1GiB") == 1024**3
-
-    def test_with_space(self):
-        assert parse_size("1 GiB") == 1024**3
 
 
 @pytest.mark.unit

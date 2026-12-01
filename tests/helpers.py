@@ -1,178 +1,107 @@
+"""Small, editable HDF5 inputs for dataset integration tests."""
+
 import h5py
 import numpy as np
 
 
-def write_hdf5flat_testfile(path):
-    # create a flat hdf5 file with a multiple datasets
-    with h5py.File(path, "w") as hf:
-        hf["field1"] = np.arange(10)
-        hf["field2"] = np.arange(10)
-
-
 class DummyGadgetFile:
     def __init__(self):
-        self.header = dict()
-        self.parameters = dict()
-        self.particles = dict()
-        self.path = None  # path to the file after first write
-        self.create_dummyheader()
-        self.create_dummyparameters()
+        self.header = {
+            "Time": 1.0,
+            "Redshift": 0.0,
+            "BoxSize": 100.0,
+            "NumFilesPerSnapshot": 1,
+            "Omega0": 0.3,
+            "OmegaBaryon": 0.04,
+            "OmegaLambda": 0.7,
+            "HubbleParam": 0.7,
+        }
+        for flag in (
+            "Sfr",
+            "Cooling",
+            "StellarAge",
+            "Metals",
+            "Feedback",
+            "DoublePrecision",
+            "IC_Info",
+            "LptInitCond",
+        ):
+            self.header[f"Flag_{flag}"] = 0
 
-    def create_dummyheader(self):
-        header = self.header
-        header["Time"] = 1.0
-        header["Redshift"] = 0.0
-        header["BoxSize"] = 100.0
-        attrs_int_keys = [
-            "NumFilesPerSnapshot",
-            "Flag_Sfr",
-            "Flag_Cooling",
-            "Flag_StellarAge",
-            "Flag_Metals",
-            "Flag_Feedback",
-            "Flag_DoublePrecision",
-            "Flag_IC_Info",
-            "Flag_LptInitCond",
-        ]
-        for key in attrs_int_keys:
-            header[key] = 0
-        # set cosmology
-        header["Omega0"] = 0.3
-        header["OmegaBaryon"] = 0.04
-        header["OmegaLambda"] = 0.7
-        header["HubbleParam"] = 0.7
-
-    def create_dummyparameters(self):
-        pass
+        self.parameters = {}
+        self.particles = {}
+        self.path = None
 
     def write(self, path):
-        with h5py.File(path, "w") as hf:
-            if self.header is not None:
-                grp = hf.create_group("Header")
-                for key in self.header:
-                    grp.attrs[key] = self.header[key]
-            if self.parameters is not None:
-                grp = hf.create_group("Parameters")
-                for key in self.parameters:
-                    grp.attrs[key] = self.parameters[key]
-            for key in self.particles:
-                gname = key
-                hf.create_group(gname)
-                for field in self.particles[key]:
-                    hf[gname].create_dataset(field, data=self.particles[key][field])
+        with h5py.File(path, "w") as file:
+            for name, attributes in (
+                ("Header", self.header),
+                ("Parameters", self.parameters),
+            ):
+                if attributes is not None:
+                    file.create_group(name).attrs.update(attributes)
+            for name, fields in self.particles.items():
+                group = file.create_group(name)
+                for field, values in fields.items():
+                    group.create_dataset(field, data=values)
         self.path = path
 
 
 class DummyGadgetSnapshotFile(DummyGadgetFile):
-    """Creates a dummy GadgetStyleSnapshot in memory that can be modified and saved to disk."""
+    """Change the header, parameters or particle arrays before calling write()."""
 
-    def __init__(self):
+    def __init__(self, lengths=(1, 1, 0, 1, 1, 1)):
         super().__init__()
-        # by default, create a dummy snapshot structure
-        self.create_dummyheader()
-        self.create_dummyfieldcontainer()
-
-    def create_dummyheader(self, lengths=None):
-        super().create_dummyheader()
-        if lengths is None:
-            lengths = [1, 1, 0, 1, 1, 1]
-        header = self.header
-        header["NumPart_ThisFile"] = lengths
-        header["NumPart_Total"] = lengths
-        header["NumPart_Total_HighWord"] = [0, 0, 0, 0, 0, 0]
-        header["MassTable"] = [0, 0, 0, 0, 0, 0]
-
-    def create_dummyparameters(self):
-        pass
-
-    def create_dummyfieldcontainer(self, lengths=None):
-        pdata = self.particles
-        if lengths is None:
-            lengths = [1, 1, 0, 1, 1, 1]
-        for i in range(6):
-            n = lengths[i]
-            gname = "PartType%i" % i
-            pdata[gname] = dict()
-            pdata[gname]["Coordinates"] = np.zeros((n, 3), dtype=float)
-            pdata[gname]["ParticleIDs"] = np.zeros((n,), dtype=int)
-            pdata[gname]["Velocities"] = np.zeros((n, 3), dtype=float)
-            if gname == "PartType0":
-                pdata[gname]["Masses"] = np.zeros((n,), dtype=float)
-                pdata[gname]["Density"] = np.zeros((n,), dtype=float)
-        self.particles = pdata
+        self.header.update(
+            NumPart_ThisFile=list(lengths),
+            NumPart_Total=list(lengths),
+            NumPart_Total_HighWord=[0] * 6,
+            MassTable=[0] * 6,
+        )
+        for i, n in enumerate(lengths):
+            self.particles[f"PartType{i}"] = {
+                "Coordinates": np.zeros((n, 3)),
+                "ParticleIDs": np.zeros(n, dtype=int),
+                "Velocities": np.zeros((n, 3)),
+            }
+        self.particles["PartType0"].update(
+            Masses=np.zeros(lengths[0]), Density=np.zeros(lengths[0])
+        )
 
 
 class DummyGadgetCatalogFile(DummyGadgetFile):
     def __init__(self):
         super().__init__()
-        self.create_dummyheader()
-        self.create_dummyfieldcontainer()
-
-    def create_dummyheader(self, lengths=None):
-        super().create_dummyheader()
-        if lengths is None:
-            lengths = [1, 1]  # halos and subgroups
-        header = self.header
-        header["Ngroups_ThisFile"] = lengths[0]
-        header["Ngroups_Total"] = lengths[0]
-        header["Nsubgroups_ThisFile"] = lengths[1]
-        header["Nsubgroups_Total"] = lengths[1]
-
-    def create_dummyfieldcontainer(self, lengths=None):
-        pdata = self.particles
-        if lengths is None:
-            lengths = [1, 1]
-        # Groups
-        grp = dict()
-        pdata["Group"] = grp
-        ngroups = lengths[0]
-        grp["GroupPos"] = np.zeros((ngroups, 3), dtype=float)
-        grp["GroupMass"] = np.zeros((ngroups,), dtype=float)
-        grp["GroupVel"] = np.zeros((ngroups, 3), dtype=float)
-        grp["GroupLenType"] = np.ones((ngroups, 6), dtype=int)
-        grp["GroupLen"] = grp["GroupLenType"].sum(axis=1)
-        # Subhalos
-        sh = dict()
-        pdata["Subhalo"] = sh
-        nsubs = lengths[1]
-        sh["SubhaloPos"] = np.zeros((nsubs, 3), dtype=float)
-        sh["SubhaloMass"] = np.zeros((nsubs,), dtype=float)
-        sh["SubhaloVel"] = np.zeros((nsubs, 3), dtype=float)
-        sh["SubhaloLenType"] = np.ones((nsubs, 6), dtype=int)
-        sh["SubhaloLen"] = sh["SubhaloLenType"].sum(axis=1)
-        sh["SubhaloGrNr"] = np.zeros((nsubs,), dtype=int)
+        self.header.update(
+            Ngroups_ThisFile=1,
+            Ngroups_Total=1,
+            Nsubgroups_ThisFile=1,
+            Nsubgroups_Total=1,
+        )
+        for prefix in ("Group", "Subhalo"):
+            lengths = np.ones((1, 6), dtype=int)
+            self.particles[prefix] = {
+                f"{prefix}Pos": np.zeros((1, 3)),
+                f"{prefix}Mass": np.zeros(1),
+                f"{prefix}Vel": np.zeros((1, 3)),
+                f"{prefix}LenType": lengths,
+                f"{prefix}Len": lengths.sum(axis=1),
+            }
+        self.particles["Subhalo"]["SubhaloGrNr"] = np.zeros(1, dtype=int)
 
 
 class DummyTNGFile(DummyGadgetSnapshotFile):
     def __init__(self):
         super().__init__()
-        self.create_dummyheader()
-        self.create_dummyparameters()
-
-    def create_dummyheader(self, lengths=None):
-        super().create_dummyheader(lengths)
-        header = self.header
-        header["BoxSize"] = 35000.0
-        header["UnitLength_in_cm"] = 3.085678e21
-        header["UnitMass_in_g"] = 1.989e43
-        header["UnitVelocity_in_cm_per_s"] = 100000.0
-
-    def create_dummyparameters(self):
-        super().create_dummyparameters()
-        params = self.parameters
-        icf = "/zhome/academic/HLRS/lha/zahapill/ics/ics_illustrisTNGboxes/L35n2160TNG/output/ICs"
-        params["InitCondFile"] = icf
-
-    def create_dummyfieldcontainer(self, lengths=None):
-        super().create_dummyfieldcontainer()
-        pdata = self.particles
-        ngas = pdata["PartType0"]["Coordinates"].shape[0]
-        extra_keys = ["StarFormationRate"]
-        for key in extra_keys:
-            pdata["PartType0"][key] = np.zeros((ngas,), dtype=float)
-
-
-def write_gadget_testfile(path):
-    # create a dummy Gadget snapshot
-    dummy = DummyGadgetSnapshotFile()
-    dummy.write(path)
+        self.header.update(
+            BoxSize=35000.0,
+            UnitLength_in_cm=3.085678e21,
+            UnitMass_in_g=1.989e43,
+            UnitVelocity_in_cm_per_s=100000.0,
+        )
+        self.parameters["InitCondFile"] = (
+            "/zhome/academic/HLRS/lha/zahapill/ics/ics_illustrisTNGboxes/L35n2160TNG/output/ICs"
+        )
+        self.particles["PartType0"]["StarFormationRate"] = np.zeros(
+            self.header["NumPart_Total"][0]
+        )
