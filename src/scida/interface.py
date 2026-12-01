@@ -8,6 +8,9 @@ import abc
 import hashlib
 import logging
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import copy
 from typing import Any
 
 import dask
@@ -23,6 +26,20 @@ from scida.misc import check_config_for_dataset
 from scida.registries import dataset_type_registry
 
 log = logging.getLogger(__name__)
+
+# Selection hooks and decorated methods both access the current view via snap.data.
+_selection_data: ContextVar[dict[int, FieldContainer]] = ContextVar(
+    "scida_selection_data", default={}
+)
+
+
+@contextmanager
+def _selection_scope(dataset, data):
+    token = _selection_data.set({**_selection_data.get(), id(dataset): data})
+    try:
+        yield
+    finally:
+        _selection_data.reset(token)
 
 
 class MixinMeta(type):
@@ -40,6 +57,19 @@ class BaseDataset(metaclass=MixinMeta):
     """
     Base class for all datasets.
     """
+
+    @property
+    def data(self) -> FieldContainer:
+        """Fields visible in the current selection, or the dataset's full fields."""
+        return _selection_data.get().get(id(self), self._data)
+
+    @data.setter
+    def data(self, value: FieldContainer) -> None:
+        selections = _selection_data.get()
+        if id(self) in selections:
+            _selection_data.set({**selections, id(self): value})
+        else:
+            self._data = value
 
     def __init__(
         self,
@@ -450,24 +480,24 @@ class Selector(object):
         """
 
         def newfn(*args, **kwargs):
-            # TODO: Add graceful exit/restore after exception in self.prepare
-            self.data_backup = args[0].data
-            self.data = args[0].data.copy_skeleton()
-            # deepdictkeycopy(self.data_backup, self.data)
-
-            self.prepare(*args, **kwargs)
-            if self.keys is None:
-                raise NotImplementedError(
-                    "Subclass implementation needed for self.keys!"
-                )
-            if kwargs.pop("dropkeys", True):
-                for k in self.keys:
-                    kwargs.pop(k, None)
-            try:
-                result = fn(*args, **kwargs)
-                return result
-            finally:
-                self.finalize(*args, **kwargs)
+            # The decorator instance is shared by every call to this method.
+            selection = copy(self)
+            dataset = args[0]
+            selection.data_backup = dataset.data
+            selection.data = selection.data_backup.copy_skeleton()
+            with _selection_scope(dataset, selection.data_backup):
+                selection.prepare(*args, **kwargs)
+                if selection.keys is None:
+                    raise NotImplementedError(
+                        "Subclass implementation needed for self.keys!"
+                    )
+                if kwargs.pop("dropkeys", True):
+                    for k in selection.keys:
+                        kwargs.pop(k, None)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    selection.finalize(*args, **kwargs)
 
         return newfn
 

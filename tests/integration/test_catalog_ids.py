@@ -1,6 +1,8 @@
 """Integration tests for catalog ID assignment (GroupID, SubhaloID)."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import dask
 import dask.array as da
@@ -15,6 +17,7 @@ from scida.customs.arepo.TNGcluster.dataset import TNGClusterSnapshot
 from scida.customs.gadgetstyle.dataset import GadgetStyleSnapshot
 from scida.discovertypes import CandidateStatus
 from scida.fields import FieldContainer
+from scida.interface import BaseDataset
 
 
 def _create_arepo_snapshot_and_catalog(tmp_path, parttype=0):
@@ -102,6 +105,80 @@ def _create_arepo_snapshot_and_catalog(tmp_path, parttype=0):
         sh.create_dataset("SubhaloMass", data=np.zeros(nsubs, dtype=np.float64))
 
     return snap_path, cat_path
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fail_recipe", [False, True], ids=["success", "exception"])
+def test_nested_selection_preserves_both_snapshots(tmp_path, fail_recipe):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_path, other_cat = _create_arepo_snapshot_and_catalog(other_dir)
+    with h5py.File(other_path, "r+") as f:
+        f["PartType0/ParticleIDs"][:] = np.arange(1000, 1100)
+    other = load(other_path, catalog=other_cat, units=False)
+    original, other_original = snap.data, other.data
+
+    @snap.data.register_field("PartType0", name="RelativeMass")
+    def relative_mass(data):
+        reference = other.return_data(haloID=0)["PartType0"]["Masses"][0]
+        if fail_recipe:
+            raise RuntimeError("failed derived field")
+        return data["Masses"] / reference
+
+    if fail_recipe:
+        with pytest.raises(RuntimeError, match="failed derived field"):
+            snap.return_data(haloID=1)
+    else:
+        selected = snap.return_data(haloID=1)["PartType0"]
+        np.testing.assert_array_equal(
+            selected["ParticleIDs"].compute(), np.arange(40, 70)
+        )
+        np.testing.assert_array_equal(selected["RelativeMass"].compute(), np.ones(30))
+
+    assert snap.data is original
+    assert other.data is other_original
+    np.testing.assert_array_equal(
+        snap.data["PartType0"]["ParticleIDs"].compute(), np.arange(100)
+    )
+    np.testing.assert_array_equal(
+        other.data["PartType0"]["ParticleIDs"].compute(), np.arange(1000, 1100)
+    )
+
+
+@pytest.mark.integration
+def test_active_selection_is_local_to_its_caller(tmp_path, monkeypatch):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+    original = snap.data
+    inside, resume = Event(), Event()
+    return_data = BaseDataset.return_data
+
+    def pause_first_call(dataset):
+        if not inside.is_set():
+            inside.set()
+            assert resume.wait(timeout=10)
+        return return_data(dataset)
+
+    monkeypatch.setattr(BaseDataset, "return_data", pause_first_call)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(snap.return_data, haloID=1)
+        try:
+            assert inside.wait(timeout=10)
+            assert snap.data is original
+            second = snap.return_data(haloID=0)
+        finally:
+            resume.set()
+        selected = first.result()
+
+    np.testing.assert_array_equal(
+        selected["PartType0"]["ParticleIDs"].compute(), np.arange(40, 70)
+    )
+    np.testing.assert_array_equal(
+        second["PartType0"]["ParticleIDs"].compute(), np.arange(40)
+    )
+    assert snap.data is original
 
 
 @pytest.mark.integration
