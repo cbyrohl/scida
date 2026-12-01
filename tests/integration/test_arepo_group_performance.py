@@ -108,6 +108,31 @@ def test_grouped_sum_with_empty_only_blocks(lengths, expected):
 
 
 @pytest.mark.integration
+def test_all_empty_selection_keeps_output_metadata():
+    """Inference must not run on an empty sample when every selected group is empty."""
+    ureg = pint.UnitRegistry()
+    values = np.arange(12, dtype=np.int64).reshape(4, 3)
+    field = da.from_array(values, chunks=2) * ureg.kg
+
+    def first(values, fill_value=-1):
+        return values[0]
+
+    result = map_group_operation(
+        first,
+        np.array([0, 2, 2]),
+        np.array([2, 0, 0]),
+        {"values": field},
+        fieldnames=["values"],
+        idxlist=np.array([1, 2]),
+    )
+
+    assert result.shape == (2, 3)
+    assert result.dtype == np.int64
+    assert result.units == ureg.kg
+    np.testing.assert_array_equal(result.magnitude.compute(), np.full((2, 3), -1))
+
+
+@pytest.mark.integration
 def test_grouped_sum_accepts_object_arrays(tmp_path):
     snapshot_path, catalog_path = _create_arepo_snapshot_and_catalog(tmp_path)
     snapshot = load(snapshot_path, catalog=catalog_path, units=False)

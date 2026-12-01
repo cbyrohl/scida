@@ -1622,12 +1622,14 @@ def map_group_operation(
             log.debug(
                 "No units specified. Attempting to determine units of func output."
             )
+        # Sample a particle of a selected group. If every selected group is empty,
+        # fall back to the field's first particle so output metadata is kept.
         populated = np.flatnonzero(lengths)
         if populated.size:
             start = offsets[populated[0]]
             sample_slice = slice(start, start + 1)
         else:
-            sample_slice = slice(0, 0)
+            sample_slice = slice(0, 1)
         arrs = [field[sample_slice].compute() for field in fields]
         # remove units if present
         # arrs = [arr.magnitude if hasattr(arr, "magnitude") else arr for arr in arrs]
