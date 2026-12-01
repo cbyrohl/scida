@@ -20,7 +20,7 @@ from scida.config import (
     get_config_fromfile,
     get_simulationconfig,
 )
-from scida.fields import FieldContainer, walk_container
+from scida.fields import FieldContainer, _attach_units, walk_container
 from scida.helpers_misc import sprint
 from scida.interfaces.mixins.base import Mixin
 
@@ -564,10 +564,10 @@ class UnitMixin(Mixin):
                     else:
                         if isinstance(container[k], pint.Quantity):
                             log.debug("Field %s already has units, overwriting." % k)
-                            container[k] = container[k].magnitude * unit
+                            container[k] = _attach_units(container[k].magnitude, unit)
                         else:
                             if np.issubdtype(container[k].dtype, np.number):
-                                container[k] = unit * container[k]
+                                container[k] = _attach_units(container[k], unit)
                         if units == "cgs" and isinstance(container[k], pint.Quantity):
                             container[k] = container[k].to_base_units()
 

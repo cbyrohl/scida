@@ -8,6 +8,7 @@ import inspect
 import logging
 from collections.abc import MutableMapping
 from enum import Enum
+from numbers import Real
 
 import dask.array as da
 import dask.dataframe as dd
@@ -16,6 +17,21 @@ import pint
 from scida.helpers_misc import get_kwargs, sprint
 
 log = logging.getLogger(__name__)
+
+
+def _attach_units(field, units):
+    """Keep identity unit scales from forcing full Dask chunk reads on slicing."""
+    quantity = field * units
+    if (
+        isinstance(field, da.Array)
+        and field.dtype.kind in "iuf"
+        and isinstance(units, (pint.Quantity, pint.Unit))
+        and quantity.dtype == field.dtype
+    ):
+        scale = getattr(units, "magnitude", 1)
+        if isinstance(scale, Real) and scale == 1:
+            return type(quantity)(field, quantity.units)
+    return quantity
 
 
 class FieldType(Enum):
@@ -704,7 +720,7 @@ class FieldContainer(MutableMapping):
         field = func(self, **kwargs)
         if self.withunits and units is not None:
             if not hasattr(field, "units"):
-                field = field * units
+                field = _attach_units(field, units)
             else:
                 has_reg1 = hasattr(field.units, "_REGISTRY")
                 has_reg2 = hasattr(units, "_REGISTRY")
