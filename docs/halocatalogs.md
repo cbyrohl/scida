@@ -56,14 +56,14 @@ In above example, we fetch the virtual dask arrays holding information about the
    Satellites accordingly start at index 1.
 
 Particles that are not associated with a group or subhalo that are queried for such ID
-will return `ds.misc['unboundID']'`. This is currently set to 9223372036854775807, but might change to -1 in the future.
+will return `ds.misc['unboundID']`. This is currently set to 9223372036854775807, but might change to -1 in the future.
 
 
 This operation allows us to efficiently query the belonging of given particles.
-So, for example, we can compute the group IDs of the gas particles 1000-1099 by running
+So, for example, we can compute the group IDs of the first 100 gas particles by running
 
 ``` py
-groupid[1000:1100].compute()
+groupid[:100].compute()
 ```
 
 
@@ -73,7 +73,7 @@ Often we only want to operate with the particles of a given halo. We can efficie
 
 
 ``` py
-data = ds.return_data(haloID=42)
+data = ds.return_data(haloID=0)
 ```
 
 *data* will have the same structure as *ds.data* but restricted to particles of a given group.
@@ -81,13 +81,13 @@ data = ds.return_data(haloID=42)
 We can similarly restrict the data to a given subhalo by passing the *subhaloID* keyword instead of *haloID*:
 
 ``` py
-data = ds.return_data(subhaloID=42)
+data = ds.return_data(subhaloID=0)
 ```
 
 Note that this is the global subhalo ID (i.e. the position within the Subhalo catalog) and not the local subhalo ID (i.e. the subhalo position within the group). If you want the latter, use the *localSubhaloID* field:
 
 ``` py
-data = ds.return_data(haloID=1, localSubhaloID=3)
+data = ds.return_data(haloID=0, localSubhaloID=0)
 ```
 
 ### Applying to all groups in parallel
@@ -110,16 +110,16 @@ In many cases, we do not want the particle data of an individual group, but we w
     `grouped` call, the operation is done on subhalos instead.
 
 
-#### Baryon mass
-Let's say we want to calculate the baryon mass for each halo from the particles.
+#### Gas mass
+The sum of the gas cell masses gives the total gas mass in each halo.
 
 
 ``` py
-mass = ds.grouped("Masses", parttype="PartType0").sum().evaluate(compute=True)
+mass = ds.grouped("Masses", parttype="PartType0").sum().evaluate()
 mass
 ```
 
-Unless *compute=True* a dask operation is returned.
+Pass `compute=False` to return a lazy Dask array.
 
 #### Electron mass
 Instead of an existing field, we can also pass another dask array of matching field for the given particle species (here: *PartType0*). The following example calculates the total mass of electrons in each halo.
@@ -134,13 +134,13 @@ mp = 1.7e-24 # cgs
 ne = gas["ElectronAbundance"] * 0.76 * gas["Density"]/mp
 vol = gas["Masses"] / gas["Density"]
 emass_field = vol * me * ne
-emass = ds.grouped(emass_field).sum().evaluate(compute=True)
+emass = ds.grouped({"electron_mass": emass_field}).sum().evaluate()
 emass
 ```
 
 #### Heaviest black hole
 ``` py
-bhmassmax = ds.grouped("Masses", parttype="PartType5").max().evaluate()
+bhmassmax = ds.grouped("BH_Mass", parttype="PartType5").max().evaluate()
 bhmassmax
 ```
 
@@ -149,28 +149,29 @@ bhmassmax
 
 ``` py
 import numpy as np
-from scipy.stats import binned_statistic
 
 grp = ds.data["Group"]
-pos3 = gas["Coordinates"] - grp["GroupPos"][gas["GroupID"]]
-p, u = pos3.magnitude, pos3.units
-dist = da.sqrt(da.sum(p**2, axis=1)) * u # (1)!
+# Unbound cells are excluded by grouped(). Give them a valid index for this lookup.
+group_index = da.where(groupid == ds.misc["unboundID"], 0, groupid)
+offset = (gas["Coordinates"] - grp["GroupPos"][group_index]).to("kpc").magnitude
+radius = da.sqrt((offset**2).sum(axis=1))  # (1)!
 
-def customfunc(dist, density, volume):
-    a = binned_statistic(dist, density, statistic="sum", bins=np.linspace(0, 200, 10))[0]
-    b = binned_statistic(dist, volume, statistic="sum", bins=np.linspace(0, 200, 10))[0]
-    return a/b
+def density_profile(radius, mass, volume):
+    edges = np.linspace(0, 200, 10)  # kpc
+    shell_mass = np.histogram(radius, bins=edges, weights=mass)[0]
+    shell_volume = np.histogram(radius, bins=edges, weights=volume)[0]
+    return np.divide(shell_mass, shell_volume, out=np.full_like(shell_mass, np.nan),
+                     where=shell_volume > 0)
 
-g = ds.grouped(dict(dist=dist, Density=gas["Density"],
-                    Volume=vol))
-s = g.apply(customfunc).evaluate()
+g = ds.grouped({"radius": radius, "mass": gas["Masses"].to("Msun").magnitude,
+                "volume": vol.to("kpc**3").magnitude})
+profiles = g.apply(density_profile).evaluate()  # Msun/kpc**3
 ```
 
 1. We do not incorporate periodic boundary conditions in this example for brevity.
 
 
-Note that here we defined a custom function *customfunc* that will be applied to each halo respectively.
-The custom function accepts any inputs we feed to *ds.grouped()*.
-The *customfunc* receives numpy representation (rather than dask arrays) as inputs.
+Here `density_profile` accepts the three fields supplied to `ds.grouped()`, in their insertion order.
+The function receives NumPy arrays for a single halo.
 As unit support with dask is still in development, unit-related warnings might occur.
 Units might not be passed, it can therefore be necessary to explicitly attach the expected units to the outputs again.

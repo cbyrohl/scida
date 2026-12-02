@@ -86,3 +86,27 @@ A subset of smaller test data sets can be downloaded for the data sets described
 ".github/actions/get-testdata-all/action.yaml" in the scida repository.
 This file also contains the symbolic links to larger data sets, which are only available
 through access to the /virgotng file system on [MPCDF](https://www.mpcdf.mpg.de/) resources.
+
+### Testing documentation examples
+
+Run the top-level Markdown examples with
+
+```bash
+uv run pytest tests/integration/test_docs.py tests/external/test_docs.py -rs
+```
+
+The integration tests supply tiny
+local snapshots. The external tests read the archive configured by `SCIDA_TESTDATA_PATH`.
+
+Fenced `py`, `python` and `pycon` blocks on a page run in order in a fresh Python
+process. For console transcripts, the runner executes the prompts, including
+continuation lines. Displayed output can describe a larger dataset than the test
+fixture. Add a Python assertion when a particular result is part of the example.
+
+For an example with a prerequisite, place an HTML comment immediately above its
+opening fence. Blocks on the same page with the same prerequisite run together.
+These groups should include their own imports and setup.
+
+- `<!-- docs-test: data LGal21_snapshot_z3 -->` uses an entry in `tests/testdata.yaml`.
+- `<!-- docs-test: packages matplotlib -->` runs when the listed packages are installed.
+- `<!-- docs-test: manual Submits a SLURM job. -->` records why a block needs a person to run it.
