@@ -97,6 +97,23 @@ class DerivedFieldRecipe(FieldRecipe):
         )
 
 
+@dataclass
+class _ScaledField:
+    """A raw recipe result and the full lazy quantity shared by copies and merges."""
+
+    raw: da.Array
+    units: pint.Quantity
+    full: pint.Quantity | None = None
+
+    def resolve(self, rows):
+        if self.full is None:
+            if rows is not None:
+                return _attach_units(self.raw[rows], self.units)
+            # Once exposed, edits through any container must be visible to all.
+            self.full = _attach_units(self.raw, self.units)
+        return self.full if rows is None else self.full[rows]
+
+
 @dataclass(frozen=True)
 class _FieldSelection:
     """A particle selection shared by the deferred fields of one container."""
@@ -105,8 +122,7 @@ class _FieldSelection:
     rows: slice | None
 
     def resolve(self, key):
-        field = self.source[key]
-        return field if self.rows is None else field[self.rows]
+        return self.source._getitem(key, rows=self.rows)
 
 
 class FieldContainer(MutableMapping):
@@ -149,7 +165,7 @@ class FieldContainer(MutableMapping):
             fieldrecipes_kwargs = {}
         self.aliases = aliases
         self.name = name
-        self._fields: dict[str, da.Array | _FieldSelection] = {}
+        self._fields: dict[str, da.Array | _FieldSelection | _ScaledField] = {}
         self._fields.update(*args, **kwargs)
         self._fieldrecipes: dict[str, FieldRecipe] = {}
         self._fieldlength = None
@@ -223,12 +239,14 @@ class FieldContainer(MutableMapping):
         selected._containers.update(self._containers)
         return selected
 
-    def _get_field(self, key):
+    def _get_field(self, key, rows=None):
         field = self._fields[key]
         if isinstance(field, _FieldSelection):
             field = field.resolve(key)
             self._fields[key] = field
-        return field
+        if isinstance(field, _ScaledField):
+            return field.resolve(rows)
+        return field if rows is None else field[rows]
 
     def info(self, level=0, name: str | None = None) -> str:
         """
@@ -730,7 +748,12 @@ class FieldContainer(MutableMapping):
         return instance
 
     def _getitem(
-        self, key, force_derived=False, update_dict=True, evaluate_recipe=True
+        self,
+        key,
+        force_derived=False,
+        update_dict=True,
+        evaluate_recipe=True,
+        rows=None,
     ):
         """
         Get an item from the container.
@@ -744,6 +767,8 @@ class FieldContainer(MutableMapping):
             Update the dictionary of instantiated fields.
         evaluate_recipe: bool
             Evaluate the recipe.
+        rows: slice | None
+            Select these rows after evaluating the recipe on the full source.
 
         Returns
         -------
@@ -755,19 +780,18 @@ class FieldContainer(MutableMapping):
         if key in self._containers:
             return self._containers[key]
         if key in self._fields and not force_derived:
-            return self._get_field(key)
-        else:
-            if key in self._fieldrecipes:
-                if not evaluate_recipe:
-                    return self._fieldrecipes[key]
-                field = self._instantiate_field(key)
-                if update_dict:
-                    self._fields[key] = field
-                return field
-            else:
-                raise KeyError("Unknown field '%s'" % key)
+            return self._get_field(key, rows)
+        if key not in self._fieldrecipes:
+            raise KeyError("Unknown field '%s'" % key)
+        if not evaluate_recipe:
+            return self._fieldrecipes[key]
+        if not update_dict:
+            field = self._instantiate_field(key)
+            return field if rows is None else field[rows]
+        self._fields[key] = self._instantiate_field(key, defer_scale=rows is not None)
+        return self._get_field(key, rows)
 
-    def _instantiate_field(self, key):
+    def _instantiate_field(self, key, defer_scale=False):
         """
         Instantiate a field from a recipe, i.e. create its dask array.
 
@@ -775,10 +799,12 @@ class FieldContainer(MutableMapping):
         ----------
         key: str
             Name of the field.
+        defer_scale: bool
+            Keep scalar unit scaling separate for row selections.
 
         Returns
         -------
-        da.Array
+        da.Array or _ScaledField
         """
         func = self._fieldrecipes[key].func
         units = self._fieldrecipes[key].units
@@ -809,6 +835,17 @@ class FieldContainer(MutableMapping):
         field = func(self, **kwargs)
         if self.withunits and units is not None:
             if not hasattr(field, "units"):
+                # Multiplying first stops Dask pushing the slice into the read.
+                # Cache the full raw result so other halos share the same recipe.
+                if (
+                    defer_scale
+                    and isinstance(field, da.Array)
+                    and field.dtype.kind in "iuf"
+                    and isinstance(units, pint.Quantity)
+                    and isinstance(units.magnitude, Real)
+                    and units.magnitude != 1
+                ):
+                    return _ScaledField(field, units)
                 field = _attach_units(field, units)
             else:
                 has_reg1 = hasattr(field.units, "_REGISTRY")

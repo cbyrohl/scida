@@ -486,3 +486,46 @@ def test_halo_field_recipes_are_deferred(tmp_path):
     np.testing.assert_array_equal(first["CenteredID"].compute(), np.arange(40) - 49.5)
     assert len(calls) == 1
     assert calls[0] is particles
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("chunksize", ["auto", 25])
+def test_halo_slices_before_applying_mass_scale(tmp_path, monkeypatch, chunksize):
+    """A scalar unit factor must not expand a halo read to whole chunks."""
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    masses = np.arange(100, dtype=np.float64)
+    with h5py.File(snap_path, "r+") as f:
+        f["PartType0/Masses"][:] = masses
+
+    snap = load(
+        snap_path,
+        catalog=cat_path,
+        units=True,
+        unitfile={"fields": {"PartType0": {"Masses": "10^10 Msun"}}},
+        chunksize=chunksize,
+    )
+    reads = []
+    getitem = h5py.Dataset.__getitem__
+
+    def record(dataset, key):
+        values = getitem(dataset, key)
+        if dataset.name == "/PartType0/Masses" and values.size:
+            reads.append(values.size)
+        return values
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", record)
+    for halo, rows in [(1, slice(40, 70)), (2, slice(70, 90))]:
+        reads.clear()
+        selected = snap.return_data(haloID=halo)["PartType0"]["Masses"]
+        assert not reads
+        actual = selected.magnitude.compute(scheduler="synchronous")
+        assert selected.units == snap.ureg.Msun
+        assert actual.dtype == masses.dtype
+        np.testing.assert_array_equal(actual, masses[rows] * 10**10)
+        assert sum(reads) == len(actual)
+
+    reads.clear()
+    full = snap.data["PartType0"].copy()["Masses"]
+    assert snap.data["PartType0"]["Masses"] is full
+    assert not reads
+    np.testing.assert_array_equal(full.magnitude.compute(), masses * 10**10)
