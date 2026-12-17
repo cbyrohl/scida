@@ -25,6 +25,31 @@ from scida.discovertypes import (
 )
 
 
+def _locate_sublink_tree(
+    postprocessing: pathlib.Path, snapnum: int, subfind_id: int
+) -> tuple[pathlib.Path, int, int, int]:
+    """Return the shard path, local row, root ID and last progenitor ID."""
+    offset_path = postprocessing / "offsets" / f"offsets_{snapnum:03d}.hdf5"
+    with h5py.File(offset_path, "r") as offsets:
+        lookup = offsets["Subhalo/SubLink"]
+        row = int(lookup["RowNum"][subfind_id])
+        if row == -1:
+            raise KeyError(
+                f"No SubLink entry for subhalo {subfind_id} at snapshot {snapnum}"
+            )
+        root_id = int(lookup["SubhaloID"][subfind_id])
+        last_id = int(lookup["LastProgenitorID"][subfind_id])
+        starts = offsets["FileOffsets/SubLink"][()]
+
+    # SubLink stores a complete progenitor subtree contiguously in one shard.
+    shard = int(np.searchsorted(starts, row, side="right")) - 1
+    if shard < 0:
+        raise ValueError(f"Invalid SubLink offset for row {row}")
+    start = row - int(starts[shard])
+    tree_path = postprocessing / "trees" / "SubLink" / f"tree_extended.{shard}.hdf5"
+    return tree_path, start, root_id, last_id
+
+
 class ArepoSimulation(GadgetStyleSimulation):
     """A series representing an Arepo simulation."""
 
@@ -81,8 +106,8 @@ class ArepoSimulation(GadgetStyleSimulation):
         Returns
         -------
         dict of str to numpy.ndarray
-            Requested fields in native catalog units, starting with the selected
-            subhalo and continuing in SubLink depth-first order.
+            Requested fields are read eagerly into memory in native catalog units.
+            Rows begin with the selected subhalo and follow SubLink depth-first order.
 
         Raises
         ------
@@ -100,25 +125,9 @@ class ArepoSimulation(GadgetStyleSimulation):
                 "Snapshot number and catalog subhalo ID must be nonnegative"
             )
 
-        postprocessing = pathlib.Path(self.path) / "postprocessing"
-        offset_path = postprocessing / "offsets" / f"offsets_{snapnum:03d}.hdf5"
-        with h5py.File(offset_path, "r") as offsets:
-            lookup = offsets["Subhalo/SubLink"]
-            row = int(lookup["RowNum"][subfind_id])
-            if row == -1:
-                raise KeyError(
-                    f"No SubLink entry for subhalo {subfind_id} at snapshot {snapnum}"
-                )
-            root_id = int(lookup["SubhaloID"][subfind_id])
-            last_id = int(lookup["LastProgenitorID"][subfind_id])
-            starts = offsets["FileOffsets/SubLink"][()]
-
-        # SubLink stores a complete progenitor subtree contiguously in one shard.
-        shard = int(np.searchsorted(starts, row, side="right")) - 1
-        if shard < 0:
-            raise ValueError(f"Invalid SubLink offset for row {row}")
-        start = row - int(starts[shard])
-        tree_path = postprocessing / "trees" / "SubLink" / f"tree_extended.{shard}.hdf5"
+        tree_path, start, root_id, last_id = _locate_sublink_tree(
+            pathlib.Path(self.path) / "postprocessing", snapnum, subfind_id
+        )
         with h5py.File(tree_path, "r") as tree:
             ids = tree["SubhaloID"]
             if start >= len(ids) or ids[start] != root_id:
@@ -126,7 +135,10 @@ class ArepoSimulation(GadgetStyleSimulation):
                     f"SubLink offsets disagree with {tree_path} at row {start}"
                 )
             if main_branch:
-                last_id = int(tree["MainLeafProgenitorID"][start])
+                leaf_id = int(tree["MainLeafProgenitorID"][start])
+                if leaf_id > last_id:
+                    raise ValueError(f"Invalid SubLink progenitor range in {tree_path}")
+                last_id = leaf_id
             stop = start + (last_id - root_id) + 1
             if stop <= start or stop > len(ids) or ids[stop - 1] != last_id:
                 raise ValueError(f"Invalid SubLink progenitor range in {tree_path}")

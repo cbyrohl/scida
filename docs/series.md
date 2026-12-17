@@ -53,8 +53,10 @@ These examples use the complete TNG50-4 series, with snapshots numbered 0 throug
 the group catalogs, and the TNG release files under `postprocessing/offsets/` and
 `postprocessing/trees/SubLink/`. In this complete series, `series[n]` is snapshot
 `n`. Pass the release snapshot number and the subhalo's row in that snapshot's
-group catalog to `get_sublink_tree`. The result maps field names to NumPy arrays in
-native catalog units. The first row is the selected subhalo. [TNG data specifications](https://www.tng-project.org/data/docs/specifications/)
+group catalog to `get_sublink_tree`. The method reads the selected rows eagerly
+into NumPy arrays in native catalog units. Pass `fields` to limit memory use,
+especially for full subtrees. Omitting it reads every field.
+The first row is the selected subhalo. [TNG data specifications](https://www.tng-project.org/data/docs/specifications/)
 
 ### Stellar mass along the main progenitor branch
 
@@ -86,16 +88,21 @@ ax.set(xlabel="Cosmic age [Gyr]", ylabel="Bound stellar mass [solar masses]")
 Measure the mean mass of the gas cells bound to the same galaxy at its three
 latest branch entries. Each progenitor has its own catalog row, given by
 `SubfindID` at its `SnapNum`. The snapshot selector uses that pair to find the
-bound cells.
+bound cells. Build each mean lazily and submit all three together so Dask
+can schedule work across snapshots.
 
 <!-- docs-test: manual Needs the TNG50-4 SubLink trees, snapshots and catalogs, plus matplotlib and illustris_python. -->
 ```python
-mean_cell_mass = []
+import dask
+
+means = []
 for n, subfind_id in zip(branch["SnapNum"][:3], branch["SubfindID"][:3]):
     snapshot = series[int(n)]
     bound = snapshot.return_data(subhaloID=int(subfind_id))
     mass = bound["PartType0"]["Masses"].to("Msun").magnitude
-    mean_cell_mass.append(mass.mean().compute())
+    means.append(mass.mean())
+
+mean_cell_mass = dask.compute(*means)
 
 fig, ax = plt.subplots()
 ax.plot(age[:3][::-1], mean_cell_mass[::-1], "o-")
