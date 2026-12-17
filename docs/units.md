@@ -21,7 +21,7 @@ Units are introduced via the [pint](https://pint.readthedocs.io/en/stable/) pack
 Sometimes, the units cannot be inferred or parsed.
 This will be indicated in the output following the call to `load()`, e.g. as:
 
-``` pycon
+``` text
 Missing units for 1 fields.
 Fields with missing units:
   - /PartType0/FieldWithoutUnits (missing)

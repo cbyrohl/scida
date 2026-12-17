@@ -27,9 +27,10 @@ A :material-database-check-outline: checkmark indicates support for converted HD
 
 Access via individual datasets are supported, e.g.:
 
+<!-- docs-test: data LGal21_snapshot_z3 -->
 ```pycon
 >>> from scida import load
->>> load("LGal_Ayromlou2021_snap58.hdf5")
+>>> load("LGal_Ayromlou2021_snap33.hdf5")
 ```
 
 while access to the series at once (i.e. loading all data for all snapshots in a folder) is **not supported**.
@@ -73,13 +74,14 @@ a convenient way to run analysis code on the TNG data sets. As TNGLab supports s
 In order to run the examples which use the [demo data](#demo-data), replace
 
 ``` py
+from scida import load
 ds = load("./snapdir_030")
 ```
 
 with
 
 ``` py
-ds = load("/home/tnguser/sims.TNG/TNG50-4/output/snapdir_030")
+ds = load("~/sims.TNG/TNG50-4/output/snapdir_030")
 ```
 
 for these examples.
