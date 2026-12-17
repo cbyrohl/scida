@@ -156,3 +156,50 @@ def test_load_distinguishes_snapshot_prefixes_in_same_directory(tmp_path, monkey
 
     np.testing.assert_array_equal(first_masses, [0.0, 1.0])
     np.testing.assert_array_equal(second_masses, [10.0, 11.0])
+
+
+def test_scaled_first_dataset_distinguishes_dask_graphs(tmp_path, monkeypatch):
+    """Read one integer dataset under different scales in a single graph."""
+    path = tmp_path / "scaled.hdf5"
+    raw = np.arange(60, dtype="int16").reshape(20, 3)
+    with h5py.File(path, "w") as f:
+        f.create_dataset("values", data=raw, chunks=(5, 3))
+
+    def scaled(scale):
+        return scida.load(
+            path, units=True, unitfile={"fields": {"values": f"{scale} m"}}
+        )
+
+    left, right = scaled(2.5), scaled(3.5)
+    reads = []
+    getitem = h5py.Dataset.__getitem__
+
+    def record(dataset, key):
+        result = getitem(dataset, key)
+        if result.size:
+            reads.append(result.shape[0])
+        return result
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", record)
+    with left.file, right.file:
+        a, b = left["values"], right["values"]
+        assert a.units == left.ureg.m
+        assert b.units == right.ureg.m
+        assert a.dtype == b.dtype == np.dtype("float64")
+        assert not reads
+        x, y = dask.compute(a.magnitude[2:6], b.magnitude[2:6], scheduler="synchronous")
+        np.testing.assert_array_equal(x, raw[2:6] * 2.5)
+        np.testing.assert_array_equal(y, raw[2:6] * 3.5)
+        assert sum(reads) == 8
+
+
+def test_first_hdf5_field_keeps_metadata_cgs_conversion(tmp_path):
+    path = tmp_path / "length.hdf5"
+    with h5py.File(path, "w") as f:
+        f["length"] = [1.0, 2.0]
+        f["length"].attrs["units"] = "km"
+    ds = scida.load(path, units="cgs")
+    with ds.file:
+        length = ds["length"]
+        assert length.units == ds.ureg.cm
+        np.testing.assert_array_equal(length.magnitude.compute(), [1e5, 2e5])
