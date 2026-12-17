@@ -8,6 +8,13 @@ import abc
 import hashlib
 import logging
 import os
+import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import copy
+from pathlib import Path
 from typing import Any
 
 import dask
@@ -23,6 +30,92 @@ from scida.misc import check_config_for_dataset
 from scida.registries import dataset_type_registry
 
 log = logging.getLogger(__name__)
+
+# Selection hooks and decorated methods both access the current view via snap.data.
+_selection_data: ContextVar[dict[int, FieldContainer]] = ContextVar(
+    "scida_selection_data", default={}
+)
+
+
+@contextmanager
+def _selection_scope(dataset, data):
+    token = _selection_data.set({**_selection_data.get(), id(dataset): data})
+    try:
+        yield
+    finally:
+        _selection_data.reset(token)
+
+
+def _is_zarr_store(path: Path) -> bool:
+    return (path / ".zgroup").exists() or (path / ".zarray").exists()
+
+
+def _can_replace_zarr_directory(path: Path) -> bool:
+    return _is_zarr_store(path) or not any(path.iterdir())
+
+
+@contextmanager
+def _zarr_save_path(destination: Path, overwrite: bool) -> Iterator[Path]:
+    """Publish a completed directory store and restore the previous one on failure."""
+    if not overwrite:
+        yield destination
+        return
+
+    if destination.is_symlink():
+        raise OSError(f"Cannot overwrite a symlinked Zarr destination: {destination}")
+    previous_stat = None
+    if destination.exists():
+        if not destination.is_dir():
+            raise zarr.errors.FSPathExistNotDir(str(destination))
+        previous_stat = destination.lstat()
+        if not _can_replace_zarr_directory(destination):
+            raise ValueError(
+                f"Directory '{destination}' exists and is not a zarr group. "
+                "Refusing to overwrite for safety."
+            )
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".scida-save-", dir=destination.parent))
+    staged = work / "new"
+    backup = work / "previous"
+    try:
+        yield staged
+        if previous_stat is not None:
+            destination.rename(backup)
+            same_directory = os.path.samestat(previous_stat, backup.lstat())
+            if not same_directory or not _can_replace_zarr_directory(backup):
+                raise FileExistsError(f"Destination changed during save: {destination}")
+        staged.rename(destination)
+    except BaseException:
+        if os.path.lexists(backup):
+            try:
+                backup.rename(destination)
+            except OSError as error:
+                raise OSError(
+                    f"Could not restore {destination}. Previous store saved at {backup}"
+                ) from error
+        raise
+    else:
+        if previous_stat is not None:
+            shutil.rmtree(backup)
+    finally:
+        # Keep the previous store available if restoring it also failed.
+        if not os.path.lexists(backup):
+            shutil.rmtree(work)
+
+
+def _zarr_entries(
+    container: FieldContainer | dict[str, Any], prefix: str = ""
+) -> Iterator[tuple[str, Any]]:
+    """Yield group paths and array leaves from a selected field tree."""
+    for name, value in container.items():
+        path = zarr.util.normalize_storage_path(f"{prefix}/{name}")
+        if isinstance(value, (FieldContainer, dict)):
+            if path:
+                yield path, value
+            yield from _zarr_entries(value, path)
+        else:
+            yield path, value
 
 
 class MixinMeta(type):
@@ -40,6 +133,19 @@ class BaseDataset(metaclass=MixinMeta):
     """
     Base class for all datasets.
     """
+
+    @property
+    def data(self) -> FieldContainer:
+        """Fields visible in the current selection, or the dataset's full fields."""
+        return _selection_data.get().get(id(self), self._data)
+
+    @data.setter
+    def data(self, value: FieldContainer) -> None:
+        selections = _selection_data.get()
+        if id(self) in selections:
+            _selection_data.set({**selections, id(self): value})
+        else:
+            self._data = value
 
     def __init__(
         self,
@@ -94,6 +200,7 @@ class BaseDataset(metaclass=MixinMeta):
         loadkwargs = dict(
             overwrite_cache=self.overwrite_cache,
             fileprefix=fileprefix,
+            chunksize=chunksize,
             virtualcache=virtualcache,
             nonvirtual_datasets=kwargs.get("nonvirtual_datasets", None),
             derivedfields_kwargs=dict(snap=self),
@@ -272,7 +379,7 @@ class BaseDataset(metaclass=MixinMeta):
 
     def save(
         self,
-        fname: str,
+        fname: str | Path,
         fields: (
             str | dict[str, list[str] | dict[str, da.Array]] | FieldContainer
         ) = "all",
@@ -289,10 +396,16 @@ class BaseDataset(metaclass=MixinMeta):
             additional attributes to save in the root group
         fname: str
             Filename to save to.
-        fields: str or dict
-            dictionary of dask arrays to save. If equal to 'all', save all fields in current dataset.
+        fields: str, dict, or FieldContainer
+            Use "all" to save every public field, including derived fields, or
+            pass a field container to export its tree. A dictionary maps group
+            paths to lists of field names or to dictionaries of supplied arrays.
+            For example, {"": ["Flux"], "Survey/Camera": ["Flux"]} selects a
+            root field and a nested field.
         overwrite
-            overwrite existing file
+            Write the replacement to a temporary sibling before publishing it.
+            Existing groups and arrays inside the source Zarr store are protected
+            from overwrite.
         zarr_kwargs
             optional arguments to pass to zarr
         cast_uints
@@ -302,24 +415,61 @@ class BaseDataset(metaclass=MixinMeta):
         -------
         None
         """
-        # We use zarr, as this way we have support to directly write into the file by the workers
-        # (rather than passing back the data chunk over the scheduler to the interface)
-        # Also, this way we can leverage new features, such as a large variety of compression methods.
-        # cast_uints: if true, we cast uints to ints; needed for some compressions (particularly zfp)
-        if zarr_kwargs is None:
-            zarr_kwargs = {}
-        if overwrite and os.path.exists(fname):
-            if os.path.isdir(fname) and len(os.listdir(fname)) > 0:
-                # check if it is a zarr group/array
-                is_zarr = os.path.exists(os.path.join(fname, ".zgroup"))
-                is_zarr |= os.path.exists(os.path.join(fname, ".zarray"))
-                if not is_zarr:
-                    raise ValueError(
-                        f"Directory '{fname}' exists and is not a zarr group. "
-                        "Refusing to overwrite for safety."
-                    )
-        store = zarr.DirectoryStore(fname, **zarr_kwargs)
-        root = zarr.group(store, overwrite=overwrite)
+        source_store = getattr(getattr(self, "file", None), "store", None)
+        if isinstance(source_store, zarr.DirectoryStore):
+            source = Path(source_store.path).resolve()
+            destination = Path(fname).resolve()
+            if source == destination:
+                raise ValueError("Cannot save a dataset over its source Zarr store.")
+            if overwrite and source.is_relative_to(destination):
+                raise ValueError(
+                    "Cannot overwrite a directory containing the source Zarr store."
+                )
+            if (
+                overwrite
+                and destination.is_relative_to(source)
+                and _is_zarr_store(destination)
+            ):
+                raise ValueError(
+                    "Cannot overwrite a group or array inside the source Zarr store."
+                )
+        selection: FieldContainer | dict[str, Any]
+        if isinstance(fields, str) and fields == "all":
+            selection = self.data
+        elif isinstance(fields, FieldContainer):
+            selection = fields
+        elif isinstance(fields, dict):
+            selection = {}
+            for path, members in fields.items():
+                if isinstance(members, dict):
+                    selection[path] = members
+                else:
+                    container = self.data
+                    for part in zarr.util.normalize_storage_path(path).split("/"):
+                        if part:
+                            container = container[part]
+                    selection[path] = {name: container[name] for name in members}
+        else:
+            raise ValueError("Invalid field specifier.")
+        entries = list(_zarr_entries(selection))
+
+        with _zarr_save_path(Path(fname).absolute(), overwrite) as output:
+            store = zarr.DirectoryStore(str(output), **(zarr_kwargs or {}))
+            root = zarr.group(store, overwrite=overwrite)
+            self._write_zarr(root, entries, overwrite, cast_uints, extra_attrs)
+
+    def _write_zarr(
+        self,
+        root: zarr.Group,
+        entries: list[tuple[str, Any]],
+        overwrite: bool,
+        cast_uints: bool,
+        extra_attrs: dict[str, Any] | None,
+    ) -> None:
+        if not overwrite:
+            for path, _ in entries:
+                if path in root:
+                    raise ValueError(f"Zarr path '{path}' already exists.")
 
         # Metadata
         defaultattributes = ["Config", "Header", "Parameters"]
@@ -336,46 +486,25 @@ class BaseDataset(metaclass=MixinMeta):
         # Data
         tasks = []
         units_to_save = {}
-        ptypes = self.data.keys()
-        if isinstance(fields, dict):
-            ptypes = fields.keys()
-        elif isinstance(fields, str):
-            if not fields == "all":
-                raise ValueError("Invalid field specifier.")
-        else:
-            raise ValueError("Invalid type for fields.")
-        for p in ptypes:
-            root.create_group(p)
-            if fields == "all":
-                fieldkeys = self.data[p]
-            else:
-                if isinstance(fields[p], dict):
-                    fieldkeys = fields[p].keys()
-                else:
-                    fieldkeys = fields[p]
-            for k in fieldkeys:
-                if not isinstance(fields, str) and isinstance(fields[p], dict):
-                    arr = fields[p][k]
-                else:
-                    arr = self.data[p][k]
-                if hasattr(arr, "magnitude"):  # if we have units, remove those here
-                    units_to_save[(p, k)] = str(arr.units)
-                    arr = arr.magnitude
-                if np.any(np.isnan(arr.shape)):
-                    arr.compute_chunk_sizes()  # very inefficient (have to do it separately for every array)
-                    arr = arr.rechunk(chunks="auto")
-                if cast_uints:
-                    if arr.dtype == np.uint64:
-                        arr = arr.astype(np.int64)
-                    elif arr.dtype == np.uint32:
-                        arr = arr.astype(np.int32)
-                task = da.to_zarr(
-                    arr, os.path.join(fname, p, k), overwrite=True, compute=False
-                )
-                tasks.append(task)
+        for path, arr in entries:
+            if isinstance(arr, (FieldContainer, dict)):
+                root.require_group(path)
+                continue
+            if hasattr(arr, "magnitude"):
+                units_to_save[path] = str(arr.units)
+                arr = arr.magnitude
+            if np.any(np.isnan(arr.shape)):
+                arr.compute_chunk_sizes()
+                arr = arr.rechunk(chunks="auto")
+            if cast_uints:
+                if arr.dtype == np.uint64:
+                    arr = arr.astype(np.int64)
+                elif arr.dtype == np.uint32:
+                    arr = arr.astype(np.int32)
+            tasks.append(da.to_zarr(arr, root.store, component=path, compute=False))
         dask.compute(tasks)
-        for (p, k), unit_str in units_to_save.items():
-            root[p][k].attrs["units"] = make_serializable(unit_str)
+        for path, units in units_to_save.items():
+            root[path].attrs["units"] = units
 
 
 class Dataset(BaseDataset):
@@ -450,24 +579,24 @@ class Selector(object):
         """
 
         def newfn(*args, **kwargs):
-            # TODO: Add graceful exit/restore after exception in self.prepare
-            self.data_backup = args[0].data
-            self.data = args[0].data.copy_skeleton()
-            # deepdictkeycopy(self.data_backup, self.data)
-
-            self.prepare(*args, **kwargs)
-            if self.keys is None:
-                raise NotImplementedError(
-                    "Subclass implementation needed for self.keys!"
-                )
-            if kwargs.pop("dropkeys", True):
-                for k in self.keys:
-                    kwargs.pop(k, None)
-            try:
-                result = fn(*args, **kwargs)
-                return result
-            finally:
-                self.finalize(*args, **kwargs)
+            # The decorator instance is shared by every call to this method.
+            selection = copy(self)
+            dataset = args[0]
+            selection.data_backup = dataset.data
+            selection.data = selection.data_backup.copy_skeleton()
+            with _selection_scope(dataset, selection.data_backup):
+                selection.prepare(*args, **kwargs)
+                if selection.keys is None:
+                    raise NotImplementedError(
+                        "Subclass implementation needed for self.keys!"
+                    )
+                if kwargs.pop("dropkeys", True):
+                    for k in selection.keys:
+                        kwargs.pop(k, None)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    selection.finalize(*args, **kwargs)
 
         return newfn
 

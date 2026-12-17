@@ -9,9 +9,8 @@ import json
 import logging
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
-
-log = logging.getLogger(__name__)
 
 import numpy as np
 
@@ -19,7 +18,7 @@ import numpy as np
 from tqdm import tqdm
 
 from scida.discovertypes import CandidateStatus
-from scida.helpers_misc import hash_path, sprint
+from scida.helpers_misc import hash_path, make_serializable, sprint
 from scida.interface import create_datasetclass_with_mixins
 from scida.io import load_metadata
 from scida.misc import (
@@ -31,6 +30,16 @@ from scida.misc import (
 from scida.registries import dataseries_type_registry
 
 log = logging.getLogger(__name__)
+
+
+def _serialize_metadata_value(value):
+    """Convert NumPy and byte metadata while keeping large arrays out of the cache."""
+    if isinstance(value, np.ndarray) and any(length >= 1000 for length in value.shape):
+        raise ValueError("Series metadata array dimensions must each be less than 1000")
+    converted = make_serializable(value)
+    if converted is value or isinstance(converted, np.generic):
+        raise TypeError(f"Cannot serialize {type(value).__name__} in series metadata")
+    return converted
 
 
 def delay_init(cls):
@@ -104,7 +113,7 @@ class DatasetSeries(object):
     names: list
         list of names for datasets
     hash: str
-        hash of the object, constructed from dataset paths.
+        Metadata cache key for the ordered dataset paths and effective dataset class.
     """
 
     def __init__(
@@ -136,29 +145,23 @@ class DatasetSeries(object):
         interface_kwargs:
             keyword arguments to pass to interface class
         """
-        self.paths = paths
+        # Bind relative paths now so delayed reads use the same files as the cache.
+        # Keep symlinks: datasets locate sibling files, such as catalogs, by path.
+        # Do not normalize: "link/../x" must still resolve ".." after the symlink.
+        cwd = os.getcwd()
+        self.paths = [
+            (
+                p
+                if os.path.isabs(p)
+                else (Path(cwd) / p if isinstance(p, Path) else os.path.join(cwd, p))
+            )
+            for p in paths
+        ]
         self.names = names
-        self.hash = hash_path("".join([str(p) for p in paths]))
         self._metadata = None
-        self._metadatafile_user = return_cachefile_path(
-            os.path.join(self.hash, "data.json")
-        )
-        self._metadatafile = self._metadatafile_user
         self.lazy = lazy
-        if overwrite_cache and self._metadatafile and os.path.exists(self._metadatafile):
-            os.remove(self._metadatafile)
-
-        # If no user cache, check dataset-local pre-cache (read-only)
-        if (
-            self._metadatafile is None or not os.path.exists(self._metadatafile)
-        ) and not overwrite_cache:
-            precache_fp = find_precached_file(self.hash, "json", str(paths[0]))
-            if precache_fp is not None:
-                self._metadatafile = precache_fp
-        for p in paths:
-            if not (isinstance(p, Path)):
-                p = Path(p)
-            if not (p.exists()):
+        for p in self.paths:
+            if not os.path.exists(p):
                 raise ValueError("Specified path '%s' does not exist." % p)
         dec = delay_init  # lazy loading
 
@@ -169,14 +172,37 @@ class DatasetSeries(object):
         datasetclass = create_datasetclass_with_mixins(datasetclass, mixins)
         self._dataset_cls = datasetclass
 
-        gen = map_interface_args(paths, *interface_args, **ikw)
+        # Precomposed classes can share a generated name but use different mixins.
+        identity = {
+            "version": 1,
+            "paths": [os.path.realpath(p) for p in self.paths],
+            "dataset_mro": [
+                (cls.__module__, cls.__qualname__)
+                for cls in getattr(datasetclass, "__mro__", ())
+            ],
+        }
+        self.hash = hash_path(json.dumps(identity))
+        self._metadatafile_user = return_cachefile_path(
+            os.path.join(self.hash, "data.json")
+        )
+        self._metadatafile = self._metadatafile_user
+        if (
+            self.paths
+            and not overwrite_cache
+            and (not self._metadatafile or not os.path.isfile(self._metadatafile))
+        ):
+            shared = find_precached_file(self.hash, "json", self.paths[0])
+            if shared is not None:
+                self._metadatafile = shared
+
+        gen = map_interface_args(self.paths, *interface_args, **ikw)
         self.datasets = [dec(datasetclass)(p, *a, **kw) for p, a, kw in gen]
 
         if not lazy:
             for ds in self.datasets:
                 ds.evaluate_lazy()
 
-        if self.metadata is None:
+        if overwrite_cache or self.metadata is None:
             log.info("Have not cached this data series. Can take a while.")
             dct = {}
             for i, (path, d) in enumerate(
@@ -384,7 +410,9 @@ class DatasetSeries(object):
         reltol:
             relative tolerance for metadata comparison
         kwargs:
-            metadata properties to compare for selection
+            Metadata properties to compare for selection. Nonnumeric properties
+            require exact matches. If only exact matches are requested, they
+            must identify a single dataset.
 
         Returns
         -------
@@ -447,14 +475,16 @@ class DatasetSeries(object):
         # find candidate closest to request
         if len(candidates) == 0:
             raise ValueError("No candidate found for given metadata.")
+        if not props_compare:
+            if len(candidates) > 1:
+                raise ValueError("Ambiguous selection request")
+            return self.get_dataset(index=candidates[0])
         idxlist = []
         for k in props_compare:
             idx = np.argmin(np.abs(np.array(candidates_props[k]) - kwargs[k]))
             idxlist.append(idx)
         if len(set(idxlist)) > 1:
             raise ValueError("Ambiguous selection request")
-        elif len(idxlist) == 0:
-            raise ValueError("No candidate found.")
         index = candidates[idxlist[0]]
         # tolerance check
         for k in props_compare:
@@ -483,90 +513,50 @@ class DatasetSeries(object):
         if self._metadata is not None:
             return self._metadata
         fp = self._metadatafile
-        if fp is not None and os.path.exists(fp):
-            with open(fp, "r") as fh:
-                md = json.load(fh)
-            cache_version = md.pop("_cache_format_version", None)
-            if cache_version != CACHE_FORMAT_VERSION:
-                log.warning("Series cache version mismatch, will recreate.")
-                # Reset to user cache path so the setter writes there.
-                # Only delete the stale file if it *is* the user cache.
-                if fp == self._metadatafile_user:
-                    try:
-                        os.remove(fp)
-                    except OSError:
-                        pass
-                else:
-                    # Pre-cache: never delete; just fall back to user path.
-                    self._metadatafile = self._metadatafile_user
-                return None
-            ikeys = sorted([int(k) for k in md.keys()])
-            mdnew = {}
-            for ik in ikeys:
-                mdnew[ik] = md[str(ik)]
-            self._metadata = mdnew
-            return self._metadata
-        return None
+        if fp is not None:
+            try:
+                with open(fp, encoding="utf-8") as stream:
+                    payload = json.load(stream)
+                if (
+                    not isinstance(payload, dict)
+                    or payload.pop("_cache_format_version", None)
+                    != CACHE_FORMAT_VERSION
+                ):
+                    raise ValueError("Series cache version mismatch")
+                self._metadata = self._indexed_metadata(payload)
+            except FileNotFoundError:
+                pass
+            except ValueError as exc:
+                log.warning("Ignoring invalid series cache %s: %s", fp, exc)
+        return self._metadata
+
+    def _indexed_metadata(self, metadata):
+        """Return one metadata dictionary per snapshot in series order."""
+        if not isinstance(metadata, dict) or len(metadata) != len(self.paths):
+            raise ValueError("Expected one metadata entry per dataset")
+        entries = {}
+        for index in range(len(self.paths)):
+            entry = metadata.get(index, metadata.get(str(index)))
+            if not isinstance(entry, dict):
+                raise ValueError(f"Missing or invalid metadata for dataset {index}")
+            entries[index] = entry
+        return entries
 
     @metadata.setter
     def metadata(self, dct):
-        """
-        Set metadata dictionary for this series, and save to disk.
-        Parameters
-        ----------
-        dct: dict
-            metadata dictionary
-
-        Returns
-        -------
-        None
-
-        """
-
-        class ComplexEncoder(json.JSONEncoder):
-            """
-            JSON encoder that can handle numpy arrays and bytes.
-            """
-
-            def default(self, obj):
-                """
-                Default recipe for encoding objects.
-                Parameters
-                ----------
-                obj: object
-                    object to encode
-
-                Returns
-                -------
-                object
-
-                """
-                if isinstance(obj, np.int64):
-                    return int(obj)
-                if isinstance(obj, np.int32):
-                    return int(obj)
-                if isinstance(obj, np.uint32):
-                    return int(obj)
-                if isinstance(obj, bytes):
-                    return obj.decode("utf-8")
-                if isinstance(obj, np.ndarray):
-                    assert len(obj) < 1000  # do not want large obs here...
-                    return list(obj)
-                try:
-                    return json.JSONEncoder.default(self, obj)
-                except TypeError as e:
-                    log.exception("obj failing json encoding: %s", obj)
-                    raise e
-
-        self._metadata = dct
+        """Replace series metadata and atomically publish its cache if configured."""
+        entries = self._indexed_metadata(dct)
         fp = self._metadatafile_user
-        if fp is not None and not os.path.exists(fp):
-            dct_with_version = {
-                "_cache_format_version": CACHE_FORMAT_VERSION,
-                **{str(k): v for k, v in dct.items()},
-            }
-            with open(fp, "w") as fh:
-                json.dump(dct_with_version, fh, cls=ComplexEncoder)
+        if fp is not None:
+            # Keep staging on the same filesystem for atomic replacement.
+            with TemporaryDirectory(dir=Path(fp).parent) as staging:
+                staged = Path(staging) / "data.json"
+                with staged.open("w", encoding="utf-8") as stream:
+                    payload = {"_cache_format_version": CACHE_FORMAT_VERSION, **entries}
+                    json.dump(payload, stream, default=_serialize_metadata_value)
+                os.replace(staged, fp)
+        self._metadatafile = fp
+        self._metadata = entries
 
 
 class DirectoryCatalog(object):

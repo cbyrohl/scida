@@ -29,6 +29,7 @@ dependencies = [
     "tqdm>=4.64.1",
     "pint>=0.24",
     "requests>=2.31.0",
+    "filelock>=3",
 ]
 
 [dependency-groups]

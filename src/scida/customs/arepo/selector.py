@@ -56,6 +56,8 @@ class ArepoSelector(Selector):
             # compute subhalo_id from subhalo_id_local
             shid_of_first_sh = snap.data["Group"]["GroupFirstSub"]
             nshs = int(snap.data["Group"]["GroupNsubs"][halo_id].compute())
+            if subhalo_id_local < 0:
+                raise ValueError("localSubhaloID must be nonnegative.")
             if subhalo_id_local >= nshs:
                 raise ValueError("localSubhaloID exceeds number of subhalos in halo.")
             subhalo_id = shid_of_first_sh[halo_id] + subhalo_id_local
@@ -83,19 +85,7 @@ class ArepoSelector(Selector):
         offsets = self.data_backup["Group"]["GroupOffsetsType"][-1, :].compute()
         # for unbound gas, we start after the last halo particles
         offsets = offsets + lengths
-        for p in self.data_backup:
-            splt = p.split("PartType")
-            if len(splt) == 1:
-                for k, v in self.data_backup[p].items():
-                    self.data[p][k] = v
-            else:
-                pnum = int(splt[1])
-                offset = offsets[pnum]
-                if hasattr(offset, "magnitude"):  # hack for issue 59
-                    offset = offset.magnitude
-                for k, v in self.data_backup[p].items():
-                    self.data[p][k] = v[offset:-1]
-        snap.data = self.data
+        self._select_particle_ranges(snap, offsets)
 
     def select_group(self, snap, idx, objtype="Group"):
         """
@@ -122,19 +112,21 @@ class ArepoSelector(Selector):
         else:
             raise ValueError("Unknown object type: %s" % objtype)
 
-        for p in self.data_backup:
-            splt = p.split("PartType")
-            if len(splt) == 1:
-                for k, v in self.data_backup[p].items():
-                    self.data[p][k] = v
-            else:
-                pnum = int(splt[1])
-                offset = offsets[pnum]
-                length = lengths[pnum]
-                if hasattr(offset, "magnitude"):  # hack for issue 59
-                    offset = offset.magnitude
-                if hasattr(length, "magnitude"):
-                    length = length.magnitude
-                for k, v in self.data_backup[p].items():
-                    self.data[p][k] = v[offset : offset + length]
+        self._select_particle_ranges(snap, offsets, lengths)
+
+    def _select_particle_ranges(self, snap, offsets, lengths=None):
+        for group, source in self.data_backup.items():
+            selection = None
+            if group.startswith("PartType"):
+                particle_type = int(group[len("PartType") :])
+                start = offsets[particle_type]
+                start = getattr(start, "magnitude", start)
+                stop = None  # Unbound particles extend to the end of the field.
+                if lengths is not None:
+                    length = lengths[particle_type]
+                    stop = start + getattr(length, "magnitude", length)
+                selection = slice(start, stop)
+
+            self.data[group] = source.select_rows(selection)
+
         snap.data = self.data

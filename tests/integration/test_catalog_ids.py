@@ -1,8 +1,12 @@
 """Integration tests for catalog ID assignment (GroupID, SubhaloID)."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from shutil import copyfile
+from threading import Event
 
 import dask
+import dask.array as da
 import h5py
 import numpy as np
 import pytest
@@ -10,8 +14,11 @@ import pytest
 from scida import load
 from scida.config import get_config
 from scida.customs.arepo.dataset import ArepoCatalog, ArepoSnapshot
+from scida.customs.arepo.TNGcluster.dataset import TNGClusterSnapshot
 from scida.customs.gadgetstyle.dataset import GadgetStyleSnapshot
 from scida.discovertypes import CandidateStatus
+from scida.fields import FieldContainer
+from scida.interface import BaseDataset
 
 
 def _create_arepo_snapshot_and_catalog(tmp_path, parttype=0):
@@ -99,6 +106,196 @@ def _create_arepo_snapshot_and_catalog(tmp_path, parttype=0):
         sh.create_dataset("SubhaloMass", data=np.zeros(nsubs, dtype=np.float64))
 
     return snap_path, cat_path
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fail_recipe", [False, True], ids=["success", "exception"])
+def test_nested_selection_preserves_both_snapshots(tmp_path, fail_recipe):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_path, other_cat = _create_arepo_snapshot_and_catalog(other_dir)
+    with h5py.File(other_path, "r+") as f:
+        f["PartType0/ParticleIDs"][:] = np.arange(1000, 1100)
+    other = load(other_path, catalog=other_cat, units=False)
+    original, other_original = snap.data, other.data
+
+    @snap.data.register_field("PartType0", name="RelativeMass")
+    def relative_mass(data):
+        reference = other.return_data(haloID=0)["PartType0"]["Masses"][0]
+        if fail_recipe:
+            raise RuntimeError("failed derived field")
+        return data["Masses"] / reference
+
+    # Derived fields are evaluated when first accessed, not during selection.
+    selected = snap.return_data(haloID=1)["PartType0"]
+    if fail_recipe:
+        with pytest.raises(RuntimeError, match="failed derived field"):
+            selected["RelativeMass"]
+    else:
+        np.testing.assert_array_equal(
+            selected["ParticleIDs"].compute(), np.arange(40, 70)
+        )
+        np.testing.assert_array_equal(selected["RelativeMass"].compute(), np.ones(30))
+
+    assert snap.data is original
+    assert other.data is other_original
+    np.testing.assert_array_equal(
+        snap.data["PartType0"]["ParticleIDs"].compute(), np.arange(100)
+    )
+    np.testing.assert_array_equal(
+        other.data["PartType0"]["ParticleIDs"].compute(), np.arange(1000, 1100)
+    )
+
+
+@pytest.mark.integration
+def test_active_selection_is_local_to_its_caller(tmp_path, monkeypatch):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+    original = snap.data
+    inside, resume = Event(), Event()
+    return_data = BaseDataset.return_data
+
+    def pause_first_call(dataset):
+        if not inside.is_set():
+            inside.set()
+            assert resume.wait(timeout=10)
+        return return_data(dataset)
+
+    monkeypatch.setattr(BaseDataset, "return_data", pause_first_call)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(snap.return_data, haloID=1)
+        try:
+            assert inside.wait(timeout=10)
+            assert snap.data is original
+            second = snap.return_data(haloID=0)
+        finally:
+            resume.set()
+        selected = first.result()
+
+    np.testing.assert_array_equal(
+        selected["PartType0"]["ParticleIDs"].compute(), np.arange(40, 70)
+    )
+    np.testing.assert_array_equal(
+        second["PartType0"]["ParticleIDs"].compute(), np.arange(40)
+    )
+    assert snap.data is original
+
+
+@pytest.mark.integration
+def test_unbound_selection_keeps_final_particle(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    with h5py.File(cat_path, "r+") as catalog:
+        catalog["Group/GroupLenType"][-1, 0] = 29
+    snap = load(snap_path, catalog=cat_path, units=False)
+
+    particles = snap.return_data(unbound=True)["PartType0"]["ParticleIDs"].compute()
+
+    np.testing.assert_array_equal(particles, [99])
+
+
+@pytest.mark.integration
+def test_local_subhalo_selection_rejects_negative_id(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+
+    with pytest.raises(ValueError, match="localSubhaloID must be nonnegative"):
+        snap.return_data(haloID=1, localSubhaloID=-1)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, [0, 1]),
+        ({"withfuzz": True}, [0, 1, 4, 5]),
+        ({"onlyfuzz": True}, [4, 5]),
+    ],
+)
+def test_tngcluster_zoom_fuzz_selection(options, expected):
+    snap = object.__new__(TNGClusterSnapshot)
+    snap.data = FieldContainer()
+    snap.data.add_container("PartType0")
+    snap.data["PartType0"]["ParticleIDs"] = da.arange(6, chunks=2)
+    snap.ntargets = 1
+    snap.lengths_zoom = {"particles": np.array([[2, 0, 0, 0, 0, 0]] * 2)}
+    snap.offsets_zoom = {"particles": np.array([[0] * 6, [4, 0, 0, 0, 0, 0]])}
+
+    particles = snap.return_data(zoomID=0, **options)["PartType0"]["ParticleIDs"]
+
+    np.testing.assert_array_equal(particles.compute(), expected)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("layout", "catalog_numbers"),
+    [
+        ("flat", [0, 2, 3]),  # equal counts, different IDs
+        ("flat", [3]),  # only the last snapshot has a catalog
+        ("directories", [0, 3]),  # gap between matching catalogs
+        ("trimmed", [0, 2, 3]),
+    ],
+)
+def test_series_pairs_catalogs_by_snapshot_id(tmp_path, layout, catalog_numbers):
+    snap_template, cat_template = _create_arepo_snapshot_and_catalog(tmp_path)
+    output = tmp_path / "run" / "output"
+    output.mkdir(parents=True)
+    numbers = [0, 1, 3]
+    suffix = "_trimmed" if layout == "trimmed" else ""
+    for number in numbers:
+        path = output / f"snap_{number:03d}{suffix}.hdf5"
+        if layout == "directories":
+            path = output / f"snapdir_{number:03d}" / f"snap_{number:03d}.0.hdf5"
+            path.parent.mkdir()
+        copyfile(snap_template, path)
+        with h5py.File(path, "r+") as snapshot:
+            snapshot["PartType0/Masses"][:] = number + 1
+
+    for number in catalog_numbers:
+        path = output / f"groups_{number}{suffix}.hdf5"
+        if layout == "directories":
+            path = output / f"groups_{number}" / f"fof_subhalo_tab_{number}.0.hdf5"
+            path.parent.mkdir()
+        copyfile(cat_template, path)
+        with h5py.File(path, "r+") as catalog:
+            catalog["Group/GroupMass"][:] = number + 10
+    if layout == "trimmed":
+        # A full-run catalog need not describe the particle ordering of an export.
+        copyfile(cat_template, output / "groups_001.hdf5")
+
+    series = load(output.parent, units=False)
+
+    assert len(series) == len(numbers)
+    for index, number in enumerate(numbers):
+        snapshot = series.get_dataset(index)
+        np.testing.assert_array_equal(
+            snapshot.data["PartType0"]["Masses"].compute(), number + 1
+        )
+        if number in catalog_numbers:
+            np.testing.assert_array_equal(
+                snapshot.data["Group"]["GroupMass"].compute(), number + 10
+            )
+        else:
+            assert snapshot.catalog is None
+            assert "Group" not in snapshot.data
+
+
+@pytest.mark.integration
+def test_explicit_catalog_resolves_ambiguous_series_catalogs(tmp_path):
+    snapshot, catalog = _create_arepo_snapshot_and_catalog(tmp_path)
+    copyfile(snapshot, tmp_path / "snap_001.hdf5")
+    other = tmp_path / "groups_0.hdf5"
+    copyfile(catalog, other)
+    with h5py.File(other, "r+") as source:
+        source["Group/GroupMass"][:] = 17
+
+    with pytest.raises(ValueError, match="Ambiguous catalog paths"):
+        load(tmp_path, units=False)
+
+    series = load(tmp_path, catalog=[other, "none"], units=False)
+    np.testing.assert_array_equal(series[0].data["Group"]["GroupMass"].compute(), 17)
+    assert "Group" not in series[1].data
 
 
 @pytest.mark.integration
@@ -221,3 +418,71 @@ def test_directory_with_non_hdf5_chunk_is_rejected(
         GadgetStyleSnapshot.validate_path(snapdir, fileprefix=fileprefix)
         == CandidateStatus.NO
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("entry", ["directory", "shard", "flat", "decoy"])
+def test_catalog_lookup_preserves_parent_path(tmp_path, entry):
+    root = tmp_path / "docs-snapshots"
+    root.mkdir()
+    snapshot, catalog = _create_arepo_snapshot_and_catalog(root)
+    if entry == "flat":
+        path = snapshot.rename(root / "minimal_TNG_snapshot_z0.hdf5")
+        catalog.rename(root / "minimal_TNG_group_z0.hdf5")
+    else:
+        snapdir = root / "snapdir_000"
+        snapdir.mkdir()
+        first = snapshot.rename(snapdir / "snap_000.0.hdf5")
+        with h5py.File(first, "r+") as shard:
+            header = shard["Header"].attrs
+            header["NumFilesPerSnapshot"] = 2
+            with h5py.File(snapdir / "snap_000.1.hdf5", "w") as empty:
+                attrs = empty.create_group("Header").attrs
+                attrs.update(header)
+                attrs["NumPart_ThisFile"] = np.zeros_like(header["NumPart_ThisFile"])
+
+        # A catalog in a different simulation must never be attached.
+        catalog_root = tmp_path / "docs-groupsshots" if entry == "decoy" else root
+        groups = catalog_root / "groups_000"
+        groups.mkdir(parents=True)
+        catalog.rename(groups / "fof_subhalo_tab_000.0.hdf5")
+        path = first if entry == "shard" else snapdir
+
+    ds = load(path, units=False)
+    if entry == "decoy":
+        assert ds.catalog is None
+    else:
+        assert isinstance(ds.catalog, ArepoCatalog)
+        expected = np.repeat([0, 1, 2, ds.misc["unboundID"]], [40, 30, 20, 10])
+        np.testing.assert_array_equal(
+            ds.data["PartType0"]["GroupID"].compute(), expected
+        )
+
+
+@pytest.mark.integration
+def test_halo_field_recipes_are_deferred(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+    particles = snap.data["PartType0"]
+    calls = []
+
+    @particles.register_field(name="CenteredID")
+    def centered_id(container):
+        calls.append(container)
+        ids = container["ParticleIDs"]
+        return ids - ids.mean()
+
+    first = snap.return_data(haloID=0)["PartType0"]
+    second = snap.return_data(haloID=1)["PartType0"]
+    assert "CenteredID" in first.keys(withrecipes=False)
+    del first["Velocities"]
+    assert "Velocities" in second.keys()
+    np.testing.assert_array_equal(second["ParticleIDs"].compute(), np.arange(40, 70))
+    assert not calls
+
+    result = second["CenteredID"]
+    assert second["CenteredID"] is result
+    np.testing.assert_array_equal(result.compute(), np.arange(40, 70) - 49.5)
+    np.testing.assert_array_equal(first["CenteredID"].compute(), np.arange(40) - 49.5)
+    assert len(calls) == 1
+    assert calls[0] is particles

@@ -15,10 +15,10 @@ from scida.io._base import ChunkedHDF5Loader, InvalidCacheError
 from scida.misc import CACHE_FORMAT_VERSION, find_precached_file, return_hdf5cachepath
 from tests.helpers import DummyGadgetSnapshotFile
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _make_chunked_snapshot(directory, nchunks=2):
     """Create a multi-chunk Gadget snapshot directory and return the dir path."""
@@ -220,6 +220,7 @@ class TestFindPrecachedFile:
         result = find_precached_file("somehash", "hdf5", str(deep), max_depth=10)
         assert result == str(fp)
 
+
 class TestChunkedLoaderPrecache:
     """Integration tests for ChunkedHDF5Loader pre-cache behavior."""
 
@@ -245,7 +246,7 @@ class TestChunkedLoaderPrecache:
         loader2 = ChunkedHDF5Loader(str(snap_dir))
         data, metadata = loader2.load(fileprefix="snap_000", chunksize="auto")
         assert data is not None
-        # Pre-cache was used directly (early return); user cache was never created.
+        assert loader2.file.filename == precache_fp
         assert not os.path.isfile(user_cachefp)
 
     def test_chunked_loader_prefers_user_cache(self, tmp_path, cachedir):
@@ -337,10 +338,8 @@ class TestSeriesPrecache:
         with open(user_fp, "r") as f:
             cache_content = json.load(f)
 
-        hsh = hash_path("".join([str(p) for p in paths]))
-        precache_fp = _create_precache_json(
-            str(paths[0]), hsh, cache_content, depth=3
-        )
+        hsh = series.hash
+        precache_fp = _create_precache_json(str(paths[0]), hsh, cache_content, depth=3)
 
         # Remove user cache
         os.remove(user_fp)
@@ -375,10 +374,8 @@ class TestSeriesPrecache:
 
         # Tamper version and place as pre-cache
         cache_content["_cache_format_version"] = CACHE_FORMAT_VERSION + 99
-        hsh = hash_path("".join([str(p) for p in paths]))
-        precache_fp = _create_precache_json(
-            str(paths[0]), hsh, cache_content, depth=3
-        )
+        hsh = series.hash
+        precache_fp = _create_precache_json(str(paths[0]), hsh, cache_content, depth=3)
 
         # Remove user cache so __init__ picks up the pre-cache
         os.remove(user_fp)
@@ -569,11 +566,10 @@ class TestDeploySeriesPrecache:
         assert series._metadatafile is not None
 
         basefolder = tmp_path / "shared"
-        result = deploy_series_precache(paths, basefolder=str(basefolder))
+        result = deploy_series_precache(series, basefolder=str(basefolder))
 
         assert os.path.isfile(result)
-        real_paths = [os.path.realpath(str(p)) for p in paths]
-        hsh = hash_path("".join(real_paths))
+        hsh = series.hash
         # depth=3: file.hdf5 -> snap_0 -> output -> sim (ancestor)
         ancestor = str(tmp_path / "sim").lstrip("/")
         expected = os.path.join(
@@ -584,6 +580,7 @@ class TestDeploySeriesPrecache:
     def test_no_local_cache_raises(self, tmp_path, cachedir):
         """FileNotFoundError when no local series cache exists."""
         from scida.devtools import deploy_series_precache
+        from scida.series import DatasetSeries
 
         snap_dirs = []
         for i in range(2):
@@ -592,10 +589,11 @@ class TestDeploySeriesPrecache:
             snap_dirs.append(d)
         paths = [list(d.glob("*.hdf5"))[0] for d in snap_dirs]
 
-        # Do NOT create a DatasetSeries (no local cache)
+        series = DatasetSeries(paths, datasetclass=Dataset)
+        os.remove(series._metadatafile_user)
         basefolder = tmp_path / "shared"
         with pytest.raises(FileNotFoundError):
-            deploy_series_precache(paths, basefolder=str(basefolder))
+            deploy_series_precache(series, basefolder=str(basefolder))
 
     def test_deployed_file_loadable(self, tmp_path, cachedir):
         """Deployed series JSON is picked up by DatasetSeries."""
@@ -615,11 +613,11 @@ class TestDeploySeriesPrecache:
 
         # Deploy — depth=3 puts it at {basefolder}/{sim}/postprocessing/scida/
         basefolder = tmp_path / "staging"
-        result = deploy_series_precache(paths, basefolder=str(basefolder))
+        result = deploy_series_precache(series, basefolder=str(basefolder))
         assert os.path.isfile(result)
 
         # Copy to real location so find_precached_file finds it
-        hsh = hash_path("".join([os.path.realpath(str(p)) for p in paths]))
+        hsh = series.hash
         precache_dir = tmp_path / "sim" / "postprocessing" / "scida"
         precache_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(result, str(precache_dir / ("%s.json" % hsh)))
@@ -634,3 +632,11 @@ class TestDeploySeriesPrecache:
         # Re-create series — should pick up the copied pre-cache
         series2 = DatasetSeries(paths, datasetclass=Dataset, lazy=True)
         assert series2.metadata is not None
+        shared = precache_dir / f"{series.hash}.json"
+        assert pathlib.Path(series2._metadatafile) == shared
+        assert not os.path.exists(user_fp)
+        previous = shared.read_bytes()
+        series2.metadata = {0: {"time": 0}, 1: {"time": 1}}
+        assert series2._metadatafile == user_fp
+        assert shared.read_bytes() == previous
+        assert DatasetSeries(paths, datasetclass=Dataset).metadata == series2.metadata
