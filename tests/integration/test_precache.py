@@ -16,6 +16,8 @@ from scida.io._base import ChunkedHDF5Loader, InvalidCacheError
 from scida.misc import CACHE_FORMAT_VERSION, find_precached_file, return_hdf5cachepath
 from tests.helpers import DummyGadgetSnapshotFile
 
+pytestmark = pytest.mark.integration
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

@@ -8,6 +8,8 @@ import pytest
 
 from scida.helpers_hdf5 import create_mergedhdf5file
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.mark.parametrize("virtual", [True, False])
 def test_create_mergedhdf5file_handles_datasets_missing_from_some_files(

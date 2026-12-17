@@ -7,14 +7,10 @@ from tests.testdata_properties import require_testdata_path
 
 
 @pytest.mark.external
-@require_testdata_path("interface")
+@require_testdata_path("interface", exclude=["gaia", "thor"], exclude_substring=True)
 def test_allunitsdiscovered(testdatapath, caplog):
-    ds = load(testdatapath)
     caplog.set_level(logging.DEBUG)
-    if "gaia" in testdatapath:
-        return
-    if "thor" in testdatapath:
-        return
+    ds = load(testdatapath)
     assert (
         "Cannot determine units from neither unit file nor metadata" not in caplog.text
     )

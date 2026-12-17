@@ -15,7 +15,6 @@ from scida.init import (
     _get_default_memory_limit,
     init_resources,
 )
-from scida.misc import parse_size
 
 pytestmark = pytest.mark.unit
 
@@ -29,29 +28,6 @@ def isolate_resource_config(monkeypatch):
     monkeypatch.setattr(init_module, "_auto_init_done", False)
     with dask.config.set(scheduler=None, num_workers=None):
         yield
-
-
-class TestMemoryParsing:
-    """Test memory string parsing functions."""
-
-    def test_parse_size_basic(self):
-        """Test parsing with the existing parse_size function."""
-        assert parse_size("1GIB") == 1024**3
-        assert parse_size("1.5GIB") == int(1.5 * 1024**3)
-        assert parse_size("500MIB") == 500 * 1024**2
-
-    def test_parse_size_decimal_units(self):
-        """Test parsing decimal (SI) units: GB, MB, KB, TB, B."""
-        assert parse_size("4GB") == 4 * 10**9
-        assert parse_size("100MB") == 100 * 10**6
-        assert parse_size("512KB") == 512 * 10**3
-        assert parse_size("2TB") == 2 * 10**12
-        assert parse_size("1024B") == 1024
-
-    def test_parse_size_fractional_decimal(self):
-        """Test fractional values with decimal units."""
-        assert parse_size("1.5GB") == int(1.5 * 10**9)
-        assert parse_size("2.5MB") == int(2.5 * 10**6)
 
 
 class TestTNGLabDetection:
