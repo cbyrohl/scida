@@ -103,10 +103,13 @@ def test_same_stem_different_extensions_require_a_choice(tmp_path):
 
 
 @pytest.mark.integration
-def test_shard_sidecars_do_not_form_another_family(snapshot_shards):
+@pytest.mark.parametrize("options", [{}, {"fileprefix": "snap_000"}])
+def test_shard_sidecars_do_not_form_another_family(snapshot_shards, options):
     directory, first, second = snapshot_shards
     (directory / (first.name + ".ewah")).write_bytes(b"index")
-    fields, _, cache, _ = load(directory)
+    (directory / "snap_000.txt").write_text("notes")
+    (directory / "snap_000.0.txt").write_text("notes")
+    fields, _, cache, _ = load(directory, **options)
     with cache:
         np.testing.assert_array_equal(fields["Masses"].compute(), [1, 2, 3, 11, 12, 13])
 
@@ -330,17 +333,41 @@ def test_ioload_failed_refresh_keeps_previous_virtual_cache(
 
 
 @pytest.mark.integration
-def test_ioload_refresh_keeps_open_readers_independent(snapshot_shards):
+@pytest.mark.parametrize("direct", [False, True], ids=["directory", "cache_path"])
+def test_ioload_refresh_keeps_open_readers_independent(snapshot_shards, direct):
     directory, _, _ = snapshot_shards
-    old_fields, _, old_file, _ = load(directory, virtualcache=True)
+    _, _, cache, _ = load(directory, virtualcache=True)
+    with cache:
+        path = pathlib.Path(cache.filename) if direct else directory
+
+    old_fields, _, old_file, _ = load(path)
     with old_file:
         with h5py.File(directory / "snap_000.2.hdf5", "w") as shard:
             shard["Masses"] = [31, 32, 33]
-        new_fields, _, new_file, _ = load(directory)
+        if direct:
+            # Only the directory loader triggers a refresh.
+            _, _, refreshed, _ = load(directory)
+            refreshed.close()
+        new_fields, _, new_file, _ = load(path)
         with new_file:
+            assert old_fields["Masses"].name != new_fields["Masses"].name
             old, new = dask.compute(old_fields["Masses"], new_fields["Masses"])
     np.testing.assert_array_equal(old, [1, 2, 3, 11, 12, 13])
     np.testing.assert_array_equal(new, [1, 2, 3, 11, 12, 13, 31, 32, 33])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("legacy", [False, True])
+def test_numbered_single_file_snapshot(tmp_path, legacy):
+    snapshot = tmp_path / "snapshot.042.hdf5"
+    with h5py.File(snapshot, "w") as shard:
+        shard.create_group("Header").attrs["NumFilesPerSnapshot"] = 1
+        shard["Masses"] = [42]
+    if legacy:
+        _write_legacy_cache(tmp_path / "snapshot.hdf5", [snapshot])
+    fields, _, cache, _ = load(tmp_path)
+    with cache:
+        np.testing.assert_array_equal(fields["Masses"].compute(), [42])
 
 
 @pytest.mark.integration

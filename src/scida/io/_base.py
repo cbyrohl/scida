@@ -533,7 +533,7 @@ class ChunkedHDF5Loader(Loader):
                 # A first/largest/explicit choice must not populate the default cache.
                 cache_prefix = os.path.join(".scida-families", ".".join(family))
 
-        paths = _family_files(self.path, families[family]) if family else []
+        paths = _family_files(self.path, family, families, filenames)
         return paths, cache_prefix
 
     def get_chunkedfiles(
@@ -671,9 +671,6 @@ class ChunkedHDF5Loader(Loader):
             )
 
         try:
-            if "_cache_generation" in hf.attrs:
-                # Open readers of the previous cache still use their original file.
-                token = (token, hf.attrs["_cache_generation"])
             datadict = load_datadict_old(
                 location,
                 self.file,
@@ -763,6 +760,8 @@ def load_datadict_old(
             stat.st_ino,
             stat.st_size,
             stat.st_mtime_ns,
+            # Direct and directory loads must distinguish replacements at one path.
+            tree["attrs"].get("/", {}).get("_cache_generation"),
         )
     elif filetype == "zarr":
         walk_zarrfile(location, tree)
@@ -984,11 +983,11 @@ def _legacy_cache_has_all_rows(datasets, files):
     return source_rows == cached_rows
 
 
-def _numbered_shard(filename, *, hdf5_only=True):
+def _numbered_shard(filename):
     parts = os.path.basename(filename).rsplit(".", 2)
     if len(parts) == 3 and parts[1].isascii() and parts[1].isdigit():
         stem, index, extension = parts
-        if not hdf5_only or extension in ("hdf5", "h5"):
+        if extension in ("hdf5", "h5"):
             return (stem, extension), int(index)
     return None
 
@@ -1054,12 +1053,7 @@ def _find_added_shards(directory, filenames, original_paths, declared, refresh):
 
     expected = _parse_snapshot_shard_count(declared)
     if expected is not None:
-        indices = [index for index, _ in current]
-        if (
-            len(indices) != expected
-            or len({index for index in indices if index < expected}) != expected
-        ):
-            raise _incomplete_snapshot(family, expected, indices)
+        _validate_shard_indices(family, expected, sorted(index for index, _ in current))
     if (refresh or expected is not None) and original_paths < {
         path for _, path in current
     }:
@@ -1086,11 +1080,17 @@ def _parse_snapshot_shard_count(declared):
     return expected if expected > 0 else None
 
 
-def _incomplete_snapshot(family, expected, indices):
+def _validate_shard_indices(family, expected, indices):
+    # In a single-file snapshot the number can be the snapshot ID (snapshot.042.hdf5).
+    if len(indices) == expected and (
+        expected == 1 or all(i == index for i, index in enumerate(indices))
+    ):
+        return
+
     sample = ", ".join(str(index) for index in indices[:10])
     if len(indices) > 10:
         sample += ", ..."
-    return FileNotFoundError(
+    raise FileNotFoundError(
         f"Incomplete HDF5 snapshot {family[0]!r}: header declares {expected} shards "
         f"with indices 0 to {expected - 1}, found {len(indices)} shards ({sample})."
     )
@@ -1111,10 +1111,9 @@ def _check_snapshot_shard_count(files):
         return
 
     family = parsed[0][0]
-    if len(files) != expected or any(
-        shard != (family, index) for index, shard in enumerate(parsed)
-    ):
-        raise _incomplete_snapshot(family, expected, [index for _, index in parsed])
+    if any(other != family for other, _ in parsed):
+        raise ValueError("Cannot combine multiple HDF5 shard families.")
+    _validate_shard_indices(family, expected, [index for _, index in parsed])
 
 
 def determine_loader(path, **kwargs):
@@ -1358,23 +1357,19 @@ def _get_chunkedfiles(
         filenames = _list_directory_files(path)
     families = _shard_families(filenames, fileprefix)
     family = _select_family(families, path, fileprefix, choose_prefix)
-    if family is None:
-        return []
-    return _family_files(path, families[family])
+    return _family_files(path, family, families, filenames)
 
 
 def _shard_families(filenames, fileprefix):
     families = {}
     for name in filenames:
-        if name.startswith((".", "bak")) or name.endswith(("~", ".bak", ".swp")):
+        if name.startswith((".", "bak")) or not name.endswith((".hdf5", ".h5")):
             continue
         if fileprefix is not None and not name.startswith(fileprefix):
             continue
-        shard = _numbered_shard(name, hdf5_only=False)
+        shard = _numbered_shard(name)
         if shard is None:
             stem, suffix = os.path.splitext(name)
-            if stem.endswith((".hdf5", ".h5")) and suffix not in (".hdf5", ".h5"):
-                continue  # Sidecar such as snap_099.0.hdf5.ewah.
             family, index = (stem, suffix.lstrip(".")), -1
         else:
             family, index = shard
@@ -1404,7 +1399,16 @@ def _select_family(families, path, fileprefix, choose_prefix):
     )
 
 
-def _family_files(path, members):
+def _family_files(path, family, families, filenames):
+    if family is None:
+        return []
+    # A visible transfer marker for the selected snapshot signals missing data.
+    for name in filenames:
+        if name.startswith(family[0] + ".") and name.lower().endswith(".partial"):
+            index = name[len(family[0]) + 1 : -len(".partial")]
+            if index.isdigit():
+                raise ValueError(f"Incomplete HDF5 transfer in {path}: {name}")
+    members = families[family]
     # A merged file beside numbered shards is handled separately as an adjacent cache.
     return [
         join(path, name)
