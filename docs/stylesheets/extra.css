@@ -356,3 +356,42 @@ a.external:hover::after,
 a.autorefs-external:hover::after {
     background-color: var(--md-accent-fg-color);
 }
+
+/* Cookbook previews keep the complete axes and color bars visible. */
+.md-typeset .grid.cards.cookbook-gallery {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: 0.8rem;
+}
+
+.md-typeset .grid.cards.cookbook-gallery > ul > li {
+    display: flex;
+    flex-direction: column;
+}
+
+.md-typeset .grid.cards.cookbook-gallery > ul > li > p:not(:last-child) {
+    margin: 0 0 0.75rem;
+}
+
+.md-typeset .grid.cards.cookbook-gallery > ul > li > hr {
+    margin: 0 0 0.75rem;
+}
+
+.md-typeset .cookbook-gallery img {
+    display: block;
+    width: 100%;
+    aspect-ratio: 6 / 5;
+    object-fit: contain;
+    background: white;
+}
+
+.md-typeset .grid.cards.cookbook-gallery > ul > li > p.cookbook-link {
+    margin-top: auto;
+    padding-top: 0.5rem;
+}
+
+.md-typeset .cookbook-gallery .cookbook-link a {
+    display: block;
+    border-top: 1px solid var(--md-default-fg-color--lightest);
+    padding-top: 0.6rem;
+    font-weight: 600;
+}

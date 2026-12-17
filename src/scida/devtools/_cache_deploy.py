@@ -16,7 +16,7 @@ import shutil
 
 from scida.config import get_config
 from scida.helpers_misc import hash_path
-from scida.misc import return_cachefile_path, return_hdf5cachepath
+from scida.misc import return_hdf5cachepath
 
 log = logging.getLogger(__name__)
 
@@ -132,9 +132,7 @@ def _detect_fileprefix(path):
     return ""
 
 
-def deploy_precache(
-    paths, basefolder=None, fileprefix=None, overwrite=False, depth=2
-):
+def deploy_precache(paths, basefolder=None, fileprefix=None, overwrite=False, depth=2):
     """
     Deploy local HDF5 cache files to a shared basefolder.
 
@@ -210,9 +208,7 @@ def deploy_precache(
         dest = os.path.join(dest_dir, "%s.hdf5" % hsh)
 
         if os.path.exists(dest) and not overwrite:
-            raise FileExistsError(
-                "Deployed cache already exists: %s" % dest
-            )
+            raise FileExistsError("Deployed cache already exists: %s" % dest)
 
         shutil.copy2(local_cache, dest)
         deployed.append(dest)
@@ -220,7 +216,7 @@ def deploy_precache(
     return deployed
 
 
-def deploy_series_precache(paths, basefolder=None, overwrite=False, depth=3):
+def deploy_series_precache(series, basefolder=None, overwrite=False, depth=3):
     """
     Deploy a local series (JSON) cache file to a shared basefolder.
 
@@ -231,8 +227,8 @@ def deploy_series_precache(paths, basefolder=None, overwrite=False, depth=3):
 
     Parameters
     ----------
-    paths : list of str or pathlib.Path
-        Ordered list of dataset paths forming the series.
+    series : DatasetSeries
+        Loaded series whose cache key includes its dataset class and mixins.
     basefolder : str or None, optional
         Target basefolder. Defaults to the ``precache_path`` config option
         (default ``~/scida_precache_files``).
@@ -255,24 +251,21 @@ def deploy_series_precache(paths, basefolder=None, overwrite=False, depth=3):
     FileExistsError
         If the target file already exists and *overwrite* is ``False``.
     """
-    if not paths:
-        raise ValueError("paths must not be empty.")
-    paths = [os.path.realpath(str(p)) for p in paths]
+    if not series.paths:
+        raise ValueError("Series must not be empty.")
 
     if basefolder is None:
         config = get_config()
         basefolder = config.get("precache_path", "~/scida_precache_files")
     basefolder = os.path.expanduser(basefolder)
 
-    hsh = hash_path("".join(paths))
-    local_cache = return_cachefile_path(os.path.join(hsh, "data.json"))
+    hsh = series.hash
+    local_cache = series._metadatafile_user
     if local_cache is None or not os.path.isfile(local_cache):
-        raise FileNotFoundError(
-            "No local series cache found (hash=%s)." % hsh
-        )
+        raise FileNotFoundError("No local series cache found (hash=%s)." % hsh)
 
     # Go up `depth` levels from the first path to find the ancestor
-    ancestor = pathlib.Path(paths[0])
+    ancestor = pathlib.Path(series.paths[0]).resolve()
     for _ in range(depth):
         ancestor = ancestor.parent
     dest_dir = os.path.join(
@@ -282,9 +275,7 @@ def deploy_series_precache(paths, basefolder=None, overwrite=False, depth=3):
     dest = os.path.join(dest_dir, "%s.json" % hsh)
 
     if os.path.exists(dest) and not overwrite:
-        raise FileExistsError(
-            "Deployed series cache already exists: %s" % dest
-        )
+        raise FileExistsError("Deployed series cache already exists: %s" % dest)
 
     shutil.copy2(local_cache, dest)
     return dest

@@ -21,11 +21,7 @@ except ImportError:
     )
 
 import scida
-from scida.devtools import (
-    MPCDF_TARGETS,
-    deploy_precache,
-    deploy_series_precache,
-)
+from scida.devtools import MPCDF_TARGETS, deploy_precache, deploy_series_precache
 
 app = typer.Typer(help="scida developer tools.")
 cache_app = typer.Typer(help="Build and deploy dataset caches.")
@@ -64,7 +60,7 @@ def deploy(
 
     typer.echo("Deploying series cache ...")
     deploy_series_precache(
-        series.paths, basefolder=basefolder, overwrite=overwrite, depth=series_depth
+        series, basefolder=basefolder, overwrite=overwrite, depth=series_depth
     )
     typer.echo("Done.")
 
@@ -90,7 +86,7 @@ def build_deploy(
 
     typer.echo("Deploying series cache ...")
     deploy_series_precache(
-        series.paths, basefolder=basefolder, overwrite=overwrite, depth=series_depth
+        series, basefolder=basefolder, overwrite=overwrite, depth=series_depth
     )
     typer.echo("Done.")
 
@@ -147,7 +143,7 @@ def deploy_all(
             series.paths, basefolder=basefolder, overwrite=overwrite, depth=depth
         )
         deploy_series_precache(
-            series.paths,
+            series,
             basefolder=basefolder,
             overwrite=overwrite,
             depth=series_depth,
@@ -179,7 +175,7 @@ def build_deploy_all(
             series.paths, basefolder=basefolder, overwrite=overwrite, depth=depth
         )
         deploy_series_precache(
-            series.paths,
+            series,
             basefolder=basefolder,
             overwrite=overwrite,
             depth=series_depth,

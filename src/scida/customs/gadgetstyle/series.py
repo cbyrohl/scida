@@ -4,7 +4,6 @@ Defines a series representing a Gadget-style simulation.
 
 from __future__ import annotations
 
-import logging
 import os
 import pathlib
 from pathlib import Path
@@ -12,8 +11,6 @@ from pathlib import Path
 from scida.discovertypes import _determine_mixins, _determine_type
 from scida.interface import create_datasetclass_with_mixins
 from scida.series import DatasetSeries
-
-log = logging.getLogger(__name__)
 
 
 class GadgetStyleSimulation(DatasetSeries):
@@ -75,7 +72,12 @@ class GadgetStyleSimulation(DatasetSeries):
                     continue  # do not require optional sources
                 raise ValueError("Specified path '%s' does not exist." % (p / subpath))
             fns = os.listdir(sp)
-            prfxs = set([f.split("_")[0] for f in fns if f.startswith(prefix)])
+            prfxs = {
+                f.split("_", 1)[0]
+                for f in fns
+                if f.startswith(prefix)
+                and (f.rsplit("_", 1)[-1].isdigit() or f.endswith(".hdf5"))
+            }
             if len(prfxs) == 0:
                 if k != "paths":
                     continue  # do not require optional sources
@@ -83,76 +85,108 @@ class GadgetStyleSimulation(DatasetSeries):
                 found_prefix = True
                 prfx = prfxs.pop()
             # ... however, sometimes runs have single-file hdf5 snapshots
-            if not found_prefix:
-                h5files = [f for f in fns if f.endswith(".hdf5")]
-                # we only test "snap" prefix for now...
-                prfx_tmp = {"gpaths": "group", "paths": "snap"}.get(k, None)
-                if prfx_tmp is not None:
-                    files = [
-                        f.split("_")[0] for f in h5files if f.startswith(prfx_tmp + "_")
+            if found_prefix:
+                paths = sorted(
+                    entry
+                    for entry in sp.glob(prfx + "_*")
+                    if entry.name.rsplit("_", 1)[-1].isdigit()
+                    or entry.suffix == ".hdf5"
+                )
+                if k == "paths":
+                    flat_files = [
+                        entry.name
+                        for entry in paths
+                        if entry.suffix == ".hdf5" and entry.is_file()
                     ]
-                    if len(files) > 1:
-                        prfx = prfx_tmp
-                        found_prefix = True
-
-            if not found_prefix:
+                    has_snapshot_directories = any(
+                        entry.name.rsplit("_", 1)[-1].isdigit() and entry.is_dir()
+                        for entry in paths
+                    )
+                    if flat_files and not has_snapshot_directories:
+                        paths = self._flat_snapshot_paths(sp, flat_files, prfx)
+            else:
+                paths = self._flat_snapshot_paths(sp, fns)
+            if not paths or (not found_prefix and len(paths) < 2):
                 raise ValueError(
                     "Could not find any files with prefix '%s' in '%s'." % (prefix, sp)
                 )
 
-            paths = sorted([p for p in sp.glob(prfx + "_*")])
-            # sometimes there are backup folders with different suffix, exclude those.
-
-            # now sort by snapshot order
-            paths = [
-                p
-                for p in paths
-                if str(p).split("_")[-1].isdigit() or str(p).endswith(".hdf5")
-            ]
-            # attempt sorting
-            try:
-                nmbrs = [int(str(p).replace(".hdf5", "").split("_")[-1]) for p in paths]
-                paths = [p for _, p in sorted(zip(nmbrs, paths))]
-            except:  # noqa
-                pass
             paths_dict[k] = paths
-
-        # make sure we have the same amount of paths respectively
-        length = None
-        mismatch_length = False
-        for k in paths_dict.keys():
-            paths = paths_dict[k]
-            if length is None:
-                length = len(paths)
-            else:
-                if length != len(paths):
-                    mismatch_length = True
-        if mismatch_length:
-            msg = """Mismatch between number of groups and snapshots.
-                     Only loading groups that have a snapshot associated."""
-            log.info(msg)
-            # extract ids
-            paths = paths_dict["paths"]
-            ids = [int(str(p).split("_")[-1]) for p in paths]
-            for k in paths_dict.keys():
-                if k == "paths":
-                    continue
-                paths = paths_dict[k]
-                paths_dict[k] = [p for p in paths if int(str(p).split("_")[-1]) in ids]
 
         paths = paths_dict.pop("paths", None)
         if paths is None:
             raise ValueError("Could not find any snapshot paths.")
+        try:
+            paths.sort(key=_snapshot_number)
+        except ValueError:
+            pass  # Discovery already sorted nonstandard export names by filename.
+
+        snapshot_keys = [
+            _snapshot_key(path, prefix_dict.get("paths", "")) for path in paths
+        ]
+        for key, companions in paths_dict.items():
+            arg = arg_dict.get(key, "catalog")
+            if arg not in interface_kwargs:
+                interface_kwargs[arg] = _match_companions(
+                    snapshot_keys, companions, prefix_dict.get(key, "")
+                )
+
         p = paths[0]
         cls = _determine_type(p)[1][0]
 
         mixins = _determine_mixins(path=p)
         cls = create_datasetclass_with_mixins(cls, mixins)
 
-        kwargs = {arg_dict.get(k, "catalog"): paths_dict[k] for k in paths_dict.keys()}
-        kwargs.update(**interface_kwargs)
+        super().__init__(paths, datasetclass=cls, lazy=lazy, **interface_kwargs)
 
-        super().__init__(paths, datasetclass=cls, lazy=lazy, **kwargs)
+    @classmethod
+    def _flat_snapshot_paths(cls, directory, names, prefix="snap"):
+        return sorted(
+            directory / name
+            for name in names
+            if name.startswith(prefix + "_")
+            and name.endswith(".hdf5")
+            and (directory / name).is_file()
+        )
+
+
+def _split_snapshot_filename(name):
+    stem = name.removesuffix(".hdf5")
+    snapshot, separator, index = stem.rpartition(".")
+    if separator and index.isascii() and index.isdigit():
+        return snapshot, int(index)
+    return stem, None
+
+
+def _snapshot_number(path):
+    stem, _ = _split_snapshot_filename(path.name)
+    return int(stem.rsplit("_", 1)[-1])
+
+
+def _snapshot_key(path: Path, prefix: str) -> str:
+    """Drop the file family and zero padding, retaining named export qualifiers."""
+    stem, _ = _split_snapshot_filename(path.name)
+    if not stem.startswith(prefix + "_"):
+        prefix = stem.partition("_")[0]  # e.g. "groups_042" with the prefix "group"
+    label = stem.removeprefix(prefix + "_")
+    number, separator, suffix = label.partition("_")
+    if number.isascii() and number.isdigit():
+        return str(int(number)) + separator + suffix
+    return label
+
+
+def _match_companions(
+    snapshot_keys: list[str], companions: list[Path], prefix: str
+) -> list[Path | None]:
+    """Align one family of optional inputs to the ordered snapshots."""
+    by_key: dict[str, Path | None] = dict.fromkeys(snapshot_keys)
+    for path in companions:
+        key = _snapshot_key(path, prefix)
+        if key in by_key:
+            if by_key[key] is not None:
+                raise ValueError(f"Ambiguous catalog paths: {by_key[key]} and {path}")
+            by_key[key] = path
+    return [by_key[key] for key in snapshot_keys]
 
 
 def _get_snapshotfolder_prefix(path) -> str:

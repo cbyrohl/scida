@@ -258,17 +258,18 @@ class TestChunkedLoaderPrecache:
         np.testing.assert_array_equal(
             ds.data["PartType0"]["Coordinates"].compute(), np.zeros((2, 3))
         )
-        # Pre-cache was used directly (early return); user cache was never created.
         assert not os.path.isfile(user_cachefp)
 
     def test_uncached_dataset_uses_temporary_file(self, tmp_path, monkeypatch):
         snap_dir = _make_chunked_snapshot(tmp_path / "sim" / "snapdir_000")
         monkeypatch.delitem(get_config(), "cache_path")
         ds = Dataset(snap_dir, fileprefix="snap_000")
-        assert ds.file.filename == ds.tempfile.name
+        assert pathlib.Path(ds.file.filename).parent == pathlib.Path(ds.tempfile.name)
         assert ds.data["PartType0"]["ParticleIDs"].compute().size == 2
 
-    @pytest.mark.parametrize("invalid", ["truncated", "stale", "incomplete"])
+    @pytest.mark.parametrize(
+        "invalid", ["truncated", "stale", "incomplete", "bad_flag", "bad_version"]
+    )
     def test_metadata_ignores_invalid_precache(self, tmp_path, invalid):
         snap_dir = _make_chunked_snapshot(tmp_path / "sim" / "snapdir_000")
         hsh = hash_path(os.path.join(snap_dir, "snap_000"))
@@ -283,6 +284,10 @@ class TestChunkedLoaderPrecache:
                     if invalid == "stale"
                     else CACHE_FORMAT_VERSION
                 )
+                if invalid == "bad_flag":
+                    hf.attrs["_cachingcomplete"] = [True, True]
+                if invalid == "bad_version":
+                    hf.attrs["_cache_format_version"] = [CACHE_FORMAT_VERSION] * 2
                 hf.create_group("Header").attrs["NumFilesPerSnapshot"] = 99
         original = shared.read_bytes()
         loader = ChunkedHDF5Loader(snap_dir)
@@ -291,6 +296,29 @@ class TestChunkedLoaderPrecache:
         assert not os.path.exists(return_hdf5cachepath(snap_dir, fileprefix="snap_000"))
         ds = Dataset(snap_dir, fileprefix="snap_000")
         assert ds._metadata_raw["/Header"]["NumFilesPerSnapshot"] == 2
+        assert shared.read_bytes() == original
+
+    def test_shared_virtual_cache_refresh_writes_only_to_user_cache(self, tmp_path):
+        directory = tmp_path / "sim" / "snapdir_000"
+        directory.mkdir(parents=True)
+        with h5py.File(directory / "snap_000.0.hdf5", "w") as shard:
+            shard["Masses"] = [1, 2]
+        loader = ChunkedHDF5Loader(directory)
+        loader.load(virtualcache=True, chunksize="auto")
+        with loader.file:
+            user = pathlib.Path(loader.file.filename)
+        shared = pathlib.Path(_create_precache_hdf5(directory, hash_path(directory)))
+        user.replace(shared)
+        original = shared.read_bytes()
+
+        with h5py.File(directory / "snap_000.1.hdf5", "w") as shard:
+            shard["Masses"] = [3]
+        reader = ChunkedHDF5Loader(directory)
+        fields, _ = reader.load(chunksize="auto", print_cachefile_creation=False)
+        with reader.file:
+            assert pathlib.Path(reader.file.filename) == user
+            assert reader.file["Masses"].is_virtual
+            np.testing.assert_array_equal(fields["Masses"].compute(), [1, 2, 3])
         assert shared.read_bytes() == original
 
     def test_chunked_loader_prefers_user_cache(self, tmp_path, cachedir):
@@ -382,7 +410,7 @@ class TestSeriesPrecache:
         with open(user_fp, "r") as f:
             cache_content = json.load(f)
 
-        hsh = hash_path("".join([str(p) for p in paths]))
+        hsh = series.hash
         precache_fp = _create_precache_json(str(paths[0]), hsh, cache_content, depth=3)
 
         # Remove user cache
@@ -419,7 +447,7 @@ class TestSeriesPrecache:
             cache_content["_cache_format_version"] = CACHE_FORMAT_VERSION + 99
         elif invalid == "missing_snapshot":
             del cache_content["1"]
-        hsh = hash_path("".join([str(p) for p in paths]))
+        hsh = series.hash
         precache_fp = _create_precache_json(str(paths[0]), hsh, cache_content, depth=3)
         if invalid == "truncated":
             pathlib.Path(precache_fp).write_bytes(b'{"0":')
@@ -614,11 +642,10 @@ class TestDeploySeriesPrecache:
         assert series._metadatafile is not None
 
         basefolder = tmp_path / "shared"
-        result = deploy_series_precache(paths, basefolder=str(basefolder))
+        result = deploy_series_precache(series, basefolder=str(basefolder))
 
         assert os.path.isfile(result)
-        real_paths = [os.path.realpath(str(p)) for p in paths]
-        hsh = hash_path("".join(real_paths))
+        hsh = series.hash
         # depth=3: file.hdf5 -> snap_0 -> output -> sim (ancestor)
         ancestor = str(tmp_path / "sim").lstrip("/")
         expected = os.path.join(
@@ -629,6 +656,7 @@ class TestDeploySeriesPrecache:
     def test_no_local_cache_raises(self, tmp_path, cachedir):
         """FileNotFoundError when no local series cache exists."""
         from scida.devtools import deploy_series_precache
+        from scida.series import DatasetSeries
 
         snap_dirs = []
         for i in range(2):
@@ -637,10 +665,11 @@ class TestDeploySeriesPrecache:
             snap_dirs.append(d)
         paths = [list(d.glob("*.hdf5"))[0] for d in snap_dirs]
 
-        # Do NOT create a DatasetSeries (no local cache)
+        series = DatasetSeries(paths, datasetclass=Dataset)
+        os.remove(series._metadatafile_user)
         basefolder = tmp_path / "shared"
         with pytest.raises(FileNotFoundError):
-            deploy_series_precache(paths, basefolder=str(basefolder))
+            deploy_series_precache(series, basefolder=str(basefolder))
 
     def test_deployed_file_loadable(self, tmp_path, cachedir):
         """Deployed series JSON is picked up by DatasetSeries."""
@@ -660,11 +689,11 @@ class TestDeploySeriesPrecache:
 
         # Deploy — depth=3 puts it at {basefolder}/{sim}/postprocessing/scida/
         basefolder = tmp_path / "staging"
-        result = deploy_series_precache(paths, basefolder=str(basefolder))
+        result = deploy_series_precache(series, basefolder=str(basefolder))
         assert os.path.isfile(result)
 
         # Copy to real location so find_precached_file finds it
-        hsh = hash_path("".join([os.path.realpath(str(p)) for p in paths]))
+        hsh = series.hash
         precache_dir = tmp_path / "sim" / "postprocessing" / "scida"
         precache_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(result, str(precache_dir / ("%s.json" % hsh)))
@@ -679,3 +708,11 @@ class TestDeploySeriesPrecache:
         # Re-create series — should pick up the copied pre-cache
         series2 = DatasetSeries(paths, datasetclass=Dataset, lazy=True)
         assert series2.metadata is not None
+        shared = precache_dir / f"{series.hash}.json"
+        assert pathlib.Path(series2._metadatafile) == shared
+        assert not os.path.exists(user_fp)
+        previous = shared.read_bytes()
+        series2.metadata = {0: {"time": 0}, 1: {"time": 1}}
+        assert series2._metadatafile == user_fp
+        assert shared.read_bytes() == previous
+        assert DatasetSeries(paths, datasetclass=Dataset).metadata == series2.metadata

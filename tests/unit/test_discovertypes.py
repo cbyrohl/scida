@@ -116,6 +116,7 @@ class TestDetectionResolution:
         assert classes == [SubfamilyDataset]
 
     def test_swift_marker_beats_generic_arepo_series_shape(self, monkeypatch, tmp_path):
+        (tmp_path / "snapdir_000").mkdir()
         for i in range(2):
             with h5py.File(tmp_path / f"flamingo_0042.{i}.hdf5", "w") as f:
                 header = f.create_group("Header")
@@ -136,6 +137,8 @@ class TestDetectionResolution:
             {"ArepoSimulation": ArepoSimulation},
         )
 
+        assert ArepoSimulation.validate_path(tmp_path) == CandidateStatus.MAYBE
+        assert SwiftSnapshot.validate_path(tmp_path).compatible
         names, classes = _determine_type(tmp_path)
 
         assert names == ["SwiftSnapshot"]
