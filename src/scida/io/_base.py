@@ -9,6 +9,7 @@ import logging
 import os
 import pathlib
 import tempfile
+from numbers import Real
 from os.path import join
 from typing import Any
 from uuid import uuid4
@@ -16,8 +17,10 @@ from uuid import uuid4
 import dask.array as da
 import h5py
 import numpy as np
+import pint
 import zarr
 from dask.base import tokenize
+from distributed.protocol import register_generic
 
 from scida.config import get_config
 from scida.fields import FieldContainer, walk_container
@@ -834,7 +837,13 @@ def load_datadict_old(
                 )
                 continue
 
-        lz = lazy and i > 0  # need one non-lazy field (?)
+        # Only defer the first field if it can use _ScaledSource. UnitMixin
+        # checks nonnumeric dtypes and converts CGS metadata on eager fields.
+        defer_first = (
+            filetype == "hdf5"
+            and withunits in (True, "code")
+            and dataset[2].kind in "iuf"
+        )
         _add_hdf5arr_to_fieldcontainer(
             file,
             container,
@@ -843,7 +852,7 @@ def load_datadict_old(
             name,
             chunksize,
             inline_array=inline_array,
-            lazy=lz,
+            lazy=lazy and (i > 0 or defer_first),
         )
 
     data = rootcontainer
@@ -1272,6 +1281,29 @@ def _cachefile_available_in_path(
     return False
 
 
+class _ScaledSource:
+    """Multiply HDF5 selections after Dask has fused slices into the read."""
+
+    def __init__(self, dataset, token, scale):
+        self.dataset = dataset
+        self.token = token
+        self.scale = scale
+        self.shape = dataset.shape
+        self.ndim = dataset.ndim
+        self.chunks = dataset.chunks
+        self.dtype = (np.empty(0, dtype=dataset.dtype) * scale).dtype
+
+    def __dask_tokenize__(self):
+        return self.token, "scaled", self.scale, self.dtype.str
+
+    def __getitem__(self, key):
+        return self.dataset[key] * self.scale
+
+
+# Serialize the nested dataset with Distributed's read-only HDF5 serializer.
+register_generic(_ScaledSource)
+
+
 def _add_hdf5arr_to_fieldcontainer(
     file,
     container,
@@ -1311,18 +1343,36 @@ def _add_hdf5arr_to_fieldcontainer(
     def field(arrs, **kwargs):
         hds = file[fieldpath]
         array_name = name
+        scaled_units = None
         if isinstance(hds, h5py.Dataset):
-            # DataFrame expressions tokenize the graph, including the live HDF5
-            # source. Give this instance its field token without reading its data.
-            hds.__dask_tokenize__ = lambda: name
+            # UnitMixin populates the recipe after the loader registers it.
+            units = (
+                arrs._fieldrecipes[fieldname].units if lazy and arrs.withunits else None
+            )
+            if (
+                isinstance(units, pint.Quantity)
+                and isinstance(units.magnitude, Real)
+                and units.magnitude != 1
+                and hds.dtype.kind in "iuf"
+            ):
+                scaled_units = units
+                hds = _ScaledSource(hds, name, units.magnitude)
+            else:
+                # DataFrame expressions tokenize the graph, including the live HDF5
+                # source. Give this instance its field token without reading its data.
+                hds.__dask_tokenize__ = lambda: name
             # Dask combines that token with the resolved chunk layout.
             array_name = None
-        return da.from_array(
+        array = da.from_array(
             hds,
             chunks=chunksize,
             name=array_name,
             inline_array=inline_array,
         )
+
+        if scaled_units is not None:
+            return type(scaled_units)(array, scaled_units.units)
+        return array
 
     if lazy:
         container.register_field(

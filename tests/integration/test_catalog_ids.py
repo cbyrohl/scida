@@ -534,3 +534,59 @@ def test_empty_catalog_preserves_snapshot_particles(tmp_path):
     np.testing.assert_array_equal(
         snapshot.data["PartType0"]["ParticleIDs"].compute(), np.arange(100)
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("chunksize", ["auto", 25])
+@pytest.mark.parametrize("halo_first", [True, False])
+def test_scaled_hdf5_slices(tmp_path, monkeypatch, chunksize, halo_first):
+    """Halo and ordinary slicing should only read the requested mass rows."""
+    path, catalog = _create_arepo_snapshot_and_catalog(tmp_path)
+    masses = np.arange(100, dtype="float32")
+    with h5py.File(path, "r+") as f:
+        del f["PartType0/Masses"]
+        f["PartType0/Masses"] = masses
+
+    snap = load(
+        path,
+        catalog=catalog,
+        units=True,
+        unitfile={"fields": {"PartType0": {"Masses": "10^10 Msun"}}},
+        chunksize=chunksize,
+    )
+    reads = []
+    getitem = h5py.Dataset.__getitem__
+
+    def record(dataset, key):
+        result = getitem(dataset, key)
+        if dataset.name == "/PartType0/Masses" and result.size:
+            reads.append(result.size)
+        return result
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", record)
+    gas = snap.data["PartType0"]
+    with snap.file:
+        for halo in (halo_first, not halo_first):
+            reads.clear()
+            if halo:
+                selected = snap.return_data(haloID=1)["PartType0"]["Masses"]
+            else:
+                selected = gas["Masses"][40:70]
+            assert not reads
+            assert selected.units == snap.ureg.Msun
+            actual = selected.magnitude.compute(scheduler="synchronous")
+            expected = masses[40:70] * 10**10
+            assert selected.dtype == actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual, expected)
+            assert sum(reads) == 30
+
+        full = gas["Masses"]
+        reads.clear()
+        np.testing.assert_array_equal(
+            full.magnitude[70:75].compute(scheduler="synchronous"),
+            masses[70:75] * 10**10,
+        )
+        assert sum(reads) == 5
+        full.magnitude[41] = 7
+        edited = snap.return_data(haloID=1)["PartType0"]["Masses"]
+        assert edited.magnitude[1].compute() == 7
