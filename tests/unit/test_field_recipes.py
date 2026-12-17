@@ -67,6 +67,54 @@ class TestRegisterField:
             field.magnitude.compute(), expected.magnitude.compute()
         )
 
+    def test_scaled_selections_share_one_recipe_and_respect_full_field_edits(self):
+        ureg = pint.UnitRegistry()
+        fc = FieldContainer(withunits=True, ureg=ureg)
+        calls = []
+
+        @fc.register_field(units=ureg.Quantity(2.5, "m"))
+        def length(container):
+            calls.append(container)
+            return da.arange(6, chunks=2, dtype="int16")
+
+        for rows in (slice(1, 4), slice(4, None), slice(0, 0)):
+            selected = fc.select_rows(rows)["length"]
+            expected = np.arange(6, dtype="int16")[rows] * 2.5
+            assert selected.dtype == expected.dtype
+            assert selected.units == ureg.m
+            np.testing.assert_array_equal(selected.magnitude.compute(), expected)
+
+        full = fc["length"]
+        full.magnitude[1] = 42
+        edited = fc.select_rows(slice(1, 2))["length"]
+        np.testing.assert_array_equal(edited.magnitude.compute(), [42])
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize("owner", [0, 1, 2], ids=["source", "copy", "merge"])
+    def test_scaled_field_edits_are_shared_after_selection(self, owner):
+        ureg = pint.UnitRegistry()
+        source = FieldContainer(withunits=True, ureg=ureg)
+
+        @source.register_field(units=ureg.Quantity(2.5, "m"))
+        def length(container):
+            return da.arange(8, chunks=4, dtype="int16").reshape(4, 2)
+
+        # Copy and merge after a slice, but before looking up the full field.
+        initial = source.select_rows(slice(1, 3))["length"]
+        np.testing.assert_array_equal(
+            initial.magnitude.compute(), [[5, 7.5], [10, 12.5]]
+        )
+        merged = FieldContainer()
+        merged.merge(source)
+        containers = source, source.copy(), merged
+        full = containers[owner]["length"]
+        full.magnitude[2, 0] = 42
+
+        for container in containers:
+            selected = container.select_rows(slice(2, 3))["length"]
+            np.testing.assert_array_equal(selected.magnitude.compute(), [[42, 12.5]])
+            assert container["length"] is full
+
     def test_register_to_self(self):
         fc = FieldContainer()
         fc["x"] = da.arange(10)
