@@ -203,3 +203,18 @@ def test_first_hdf5_field_keeps_metadata_cgs_conversion(tmp_path):
         length = ds["length"]
         assert length.units == ds.ureg.cm
         np.testing.assert_array_equal(length.magnitude.compute(), [1e5, 2e5])
+
+
+@pytest.mark.parametrize("units", [True, "code"])
+def test_first_hdf5_string_field_stays_unitless(tmp_path, units):
+    path = tmp_path / "names.hdf5"
+    names = np.array([b"foo", b"bar"])
+    with h5py.File(path, "w") as f:
+        f["names"] = names
+
+    ds = scida.load(path, units=units)
+    with ds.file:
+        field = ds["names"]
+        assert not hasattr(field, "units")
+        assert field.dtype == names.dtype
+        np.testing.assert_array_equal(field.compute(), names)

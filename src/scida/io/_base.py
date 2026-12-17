@@ -837,9 +837,13 @@ def load_datadict_old(
                 )
                 continue
 
-        # Defer the first field until its scale is known. CGS metadata still
-        # relies on UnitMixin converting the first field to base units.
-        lz = lazy and (i > 0 or (filetype == "hdf5" and withunits in (True, "code")))
+        # Only defer the first field if it can use _ScaledSource. UnitMixin
+        # checks nonnumeric dtypes and converts CGS metadata on eager fields.
+        defer_first = (
+            filetype == "hdf5"
+            and withunits in (True, "code")
+            and dataset[2].kind in "iuf"
+        )
         _add_hdf5arr_to_fieldcontainer(
             file,
             container,
@@ -848,7 +852,7 @@ def load_datadict_old(
             name,
             chunksize,
             inline_array=inline_array,
-            lazy=lz,
+            lazy=lazy and (i > 0 or defer_first),
         )
 
     data = rootcontainer
