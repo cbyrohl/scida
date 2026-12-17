@@ -21,7 +21,12 @@ from scida.discovertypes import CandidateStatus
 from scida.helpers_misc import hash_path, make_serializable, sprint
 from scida.interface import create_datasetclass_with_mixins
 from scida.io import load_metadata
-from scida.misc import map_interface_args, return_cachefile_path
+from scida.misc import (
+    CACHE_FORMAT_VERSION,
+    find_precached_file,
+    map_interface_args,
+    return_cachefile_path,
+)
 from scida.registries import dataseries_type_registry
 
 log = logging.getLogger(__name__)
@@ -177,10 +182,25 @@ class DatasetSeries(object):
             ],
         }
         self.hash = hash_path(json.dumps(identity))
-        self._metadatafile = return_cachefile_path(os.path.join(self.hash, "data.json"))
+        self._metadatafile_user = return_cachefile_path(
+            os.path.join(self.hash, "data.json")
+        )
+        self._metadatafile = self._metadatafile_user
+        if (
+            self.paths
+            and not overwrite_cache
+            and (not self._metadatafile or not os.path.isfile(self._metadatafile))
+        ):
+            shared = find_precached_file(self.hash, "json", self.paths[0])
+            if shared is not None:
+                self._metadatafile = shared
 
         gen = map_interface_args(self.paths, *interface_args, **ikw)
         self.datasets = [dec(datasetclass)(p, *a, **kw) for p, a, kw in gen]
+
+        if not lazy:
+            for ds in self.datasets:
+                ds.evaluate_lazy()
 
         if overwrite_cache or self.metadata is None:
             log.info("Have not cached this data series. Can take a while.")
@@ -496,10 +516,17 @@ class DatasetSeries(object):
         if fp is not None:
             try:
                 with open(fp, encoding="utf-8") as stream:
-                    self._metadata = self._indexed_metadata(json.load(stream))
+                    payload = json.load(stream)
+                if (
+                    not isinstance(payload, dict)
+                    or payload.pop("_cache_format_version", None)
+                    != CACHE_FORMAT_VERSION
+                ):
+                    raise ValueError("Series cache version mismatch")
+                self._metadata = self._indexed_metadata(payload)
             except FileNotFoundError:
                 pass
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 log.warning("Ignoring invalid series cache %s: %s", fp, exc)
         return self._metadata
 
@@ -519,14 +546,16 @@ class DatasetSeries(object):
     def metadata(self, dct):
         """Replace series metadata and atomically publish its cache if configured."""
         entries = self._indexed_metadata(dct)
-        fp = self._metadatafile
+        fp = self._metadatafile_user
         if fp is not None:
             # Keep staging on the same filesystem for atomic replacement.
             with TemporaryDirectory(dir=Path(fp).parent) as staging:
                 staged = Path(staging) / "data.json"
                 with staged.open("w", encoding="utf-8") as stream:
-                    json.dump(entries, stream, default=_serialize_metadata_value)
+                    payload = {"_cache_format_version": CACHE_FORMAT_VERSION, **entries}
+                    json.dump(payload, stream, default=_serialize_metadata_value)
                 os.replace(staged, fp)
+        self._metadatafile = fp
         self._metadata = entries
 
 

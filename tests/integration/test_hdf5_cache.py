@@ -48,7 +48,7 @@ def test_failed_merge_removes_partial_cache_and_can_retry(
 
 
 @pytest.mark.parametrize("damage", ["incomplete", "unreadable"])
-def test_damaged_cache_is_rebuilt(snapshot_shards, damage):
+def test_damaged_cache_is_rebuilt(snapshot_shards, damage, caplog):
     ds = load(snapshot_shards, units=False, catalog="none")
     cache = Path(ds.file.filename)
     ds.file.close()
@@ -59,9 +59,15 @@ def test_damaged_cache_is_rebuilt(snapshot_shards, damage):
     else:
         cache.write_bytes(b"invalid HDF5 header")
 
+    caplog.clear()
     restored = load(snapshot_shards, units=False, catalog="none")
 
     with restored.file:
+        assert Path(restored.file.filename) == cache
+        if damage == "incomplete":
+            assert (
+                f"Ignoring invalid cache {cache}: Incomplete cache file" in caplog.text
+            )
         assert restored.file.attrs["_cachingcomplete"]
         np.testing.assert_array_equal(
             restored.data["PartType0"]["ParticleIDs"].compute(), [17, 23]

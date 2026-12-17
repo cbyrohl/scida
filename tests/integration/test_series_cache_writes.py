@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from scida.interface import Dataset
+from scida.misc import CACHE_FORMAT_VERSION
 from scida.series import DatasetSeries
 
 pytestmark = pytest.mark.integration
@@ -23,6 +24,12 @@ def snapshot(tmp_path, monkeypatch):
         classmethod(lambda cls, raw: raw["/Header"]),
     )
     return path
+
+
+def read_cache(path):
+    payload = json.loads(Path(path).read_bytes())
+    assert payload.pop("_cache_format_version") == CACHE_FORMAT_VERSION
+    return payload
 
 
 def test_numpy_metadata_survives_cache_round_trip(snapshot):
@@ -43,7 +50,7 @@ def test_numpy_metadata_survives_cache_round_trip(snapshot):
         "matrix": [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]],
     }
     assert reopened.metadata == {0: expected}
-    assert json.loads(Path(series._metadatafile).read_text()) == {"0": expected}
+    assert read_cache(series._metadatafile) == {"0": expected}
 
 
 def test_array_size_limit_preserves_existing_metadata(snapshot):
@@ -75,7 +82,7 @@ def test_failed_publication_cleans_up_and_preserves_state(snapshot, monkeypatch)
     def reject_replacement(source, destination):
         assert Path(destination) == cache
         assert Path(source).stat().st_dev == cache.stat().st_dev
-        assert json.loads(Path(source).read_bytes()) == {"0": {"generation": 2}}
+        assert read_cache(source) == {"0": {"generation": 2}}
         assert cache.read_bytes() == previous_bytes
         raise OSError("replacement failed")
 
@@ -131,20 +138,23 @@ def test_first_failed_write_can_be_retried(snapshot, cachedir, monkeypatch):
     assert not list(cachedir.rglob("data.json"))
     series = DatasetSeries([snapshot], datasetclass=Dataset)
     assert series.metadata == {0: {"generation": 1}}
-    assert json.loads(Path(series._metadatafile).read_text()) == {
-        "0": {"generation": 1}
-    }
+    assert read_cache(series._metadatafile) == {"0": {"generation": 1}}
 
 
 @pytest.mark.parametrize(
     "damaged",
-    [b'{"0":', b"[]", b"{}", b'{"1": {}}', b'{"0": null}', b'{"0": {}, "1": {}}'],
+    [b'{"0":', b"[]", b"{}", {"1": {}}, {"0": None}, {"0": {}, "1": {}}],
 )
 def test_rebuild_unreadable_or_wrong_schema_cache(snapshot, damaged):
     series = DatasetSeries([snapshot], datasetclass=Dataset)
     cache = Path(series._metadatafile)
+    if isinstance(damaged, dict):
+        # Keep the version valid so these cases exercise entry validation.
+        damaged = json.dumps(
+            {"_cache_format_version": CACHE_FORMAT_VERSION, **damaged}
+        ).encode()
     cache.write_bytes(damaged)
 
     recovered = DatasetSeries([snapshot], datasetclass=Dataset)
     assert recovered.metadata == {0: {"generation": 1}}
-    assert json.loads(cache.read_text()) == {"0": {"generation": 1}}
+    assert read_cache(cache) == {"0": {"generation": 1}}

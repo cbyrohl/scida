@@ -16,7 +16,7 @@ from scida.helpers_hdf5 import (
 )
 from scida.io import load, load_metadata
 from scida.io._base import InvalidCacheError
-from scida.misc import return_hdf5cachepath
+from scida.misc import CACHE_FORMAT_VERSION, return_hdf5cachepath
 
 
 @pytest.fixture
@@ -161,6 +161,7 @@ def test_managed_cache_recovers_from_previously_mixed_inputs(shard_families):
     create_mergedhdf5file(cachepath, [other, first], virtual=False, max_workers=1)
     with h5py.File(cachepath, "a") as cache:
         cache.attrs["_cachingcomplete"] = True
+        cache.attrs["_cache_format_version"] = CACHE_FORMAT_VERSION
     other.unlink()
 
     assert load_metadata(directory)["/"]["family"] == 1
@@ -470,6 +471,11 @@ def test_ioload_validates_complete_legacy_cache_without_extra_io(
             shard.create_group("Header").attrs["NumFilesPerSnapshot"] = 2
     cache_path = return_hdf5cachepath(directory, fileprefix="")
     _write_legacy_cache(cache_path, [first, second])
+
+    # Exercise legacy virtual mappings on a cache hit. Unversioned managed
+    # caches intentionally trigger a rebuild before the mapping is read.
+    with h5py.File(cache_path, "r+") as cache:
+        cache.attrs["_cache_format_version"] = CACHE_FORMAT_VERSION
 
     scan, open_file = os.scandir, h5py.File
     scans, opens = [], []
