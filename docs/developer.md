@@ -41,14 +41,22 @@ If choosing this path, remove any `uv run` prefixes from the commands below acco
 
 ### Run tests
 
-To run the tests, use
+The default suite runs unit and synthetic integration tests locally and on pull requests.
 
-``` bash
-uv run pytest
+```bash
+uv run pytest                     # Both offline tiers
+uv run pytest tests/unit          # In-memory behavior
+uv run pytest tests/integration   # File formats, loaders, and component interactions
+uv run coverage run -m pytest
+uv run coverage report -m
 ```
 
-Many tests require test data sets. These might not be available to you and lead to many tests being skipped.
-
+For compatibility checks against archived simulations, set `SCIDA_TESTDATA_PATH` to the
+directory described by `tests/testdata.yaml` and run `uv run pytest tests/external -rs`.
+The weekly regression workflow runs this tier on a runner with mounted data. Set
+`SCIDA_TESTDATA_SILENT_UNAVAILABLE=FALSE` to list missing dataset cases individually.
+The live download smoke test (`tests/network`) and documentation examples
+(`tests/test_docs.py`) can also be run by passing their path to pytest.
 
 ## Contributing code
 
@@ -72,17 +80,21 @@ in the repository to install the hook.
 We use [numpydoc](https://numpydoc.readthedocs.io/en/latest/format.html) to format docstrings.
 Please annotate all functions and classes with docstrings accordingly.
 
-### Testing
+### Writing a test
 
-We use [pytest](https://docs.pytest.org/en/stable/) for testing. Add new tests for added functionality
-in a test file in the `tests` directory. Make sure to run the tests before submitting a pull request.
-
-Many tests require test data sets. These data sets are not included in the repository.
-Scida will check for the existence of these data sets and skip the tests if they are not available.
-The metadata for the test data sets is defined in "tests/testdata.yaml".
-The paths are evaluated relative to the "testdata_path" entry in the configuration,
-see [configuration](configuration.md).
-A subset of smaller test data sets can be downloaded for the data sets described in
-".github/actions/get-testdata-all/action.yaml" in the scida repository.
-This file also contains the symbolic links to larger data sets, which are only available
-through access to the /virgotng file system on [MPCDF](https://www.mpcdf.mpg.de/) resources.
+- Put selection, arithmetic, field recipes, and metadata rules in `tests/unit`.
+  Use small arrays with distinguishable values. For Dask operations, put a group
+  boundary inside a chunk, assert laziness when it is part of the contract, and
+  compare the computed values to an independently worked example.
+- Put interactions between components in `tests/integration`. Use `tmp_path`
+  and the Gadget or TNG builders in `tests/helpers.py` to create just the groups,
+  fields, and headers needed for the case. Exercise the public loader when
+  testing format detection, catalog attachment, or a save/reload round trip.
+- Mark tests with `pytest.mark.unit`, `integration`, or `external` to match
+  their tier. Use function-scoped fixtures for mutable catalogs, registries, and
+  caches. Patch at the boundary the test depends on, such as an HTTP request or
+  a failing cache write. For cache hits, check that a second read reuses the
+  result without invoking the writer. Wall-clock thresholds belong in benchmarks.
+- Keep a real-data regression when a producer's schema, header conventions, or
+  published catalog values matter. For a bug first seen on a snapshot, add the
+  smallest offline case that would have caught it.

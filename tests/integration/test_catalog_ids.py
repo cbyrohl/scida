@@ -486,3 +486,51 @@ def test_halo_field_recipes_are_deferred(tmp_path):
     np.testing.assert_array_equal(first["CenteredID"].compute(), np.arange(40) - 49.5)
     assert len(calls) == 1
     assert calls[0] is particles
+
+
+@pytest.mark.integration
+def test_merged_catalog_exposes_coordinate_aliases(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    snap = load(snap_path, catalog=cat_path, units=False)
+
+    for species, field in (
+        ("PartType0", "Coordinates"),
+        ("Group", "GroupPos"),
+        ("Subhalo", "SubhaloPos"),
+    ):
+        assert snap.get_coords(species) is snap.data[species][field]
+
+
+@pytest.mark.integration
+def test_reject_catalog_from_a_different_redshift(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    with h5py.File(cat_path, "r+") as catalog:
+        catalog["Header"].attrs["Redshift"] = 3.0
+        catalog["Header"].attrs["Time"] = 0.25
+
+    with pytest.raises(
+        ValueError, match="Redshift mismatch between snapshot and catalog"
+    ):
+        load(snap_path, catalog=cat_path, units=False)
+
+
+@pytest.mark.integration
+def test_empty_catalog_preserves_snapshot_particles(tmp_path):
+    snap_path, cat_path = _create_arepo_snapshot_and_catalog(tmp_path)
+    with h5py.File(cat_path, "r+") as catalog:
+        del catalog["Group"]
+        del catalog["Subhalo"]
+        for count in (
+            "Ngroups_Total",
+            "Ngroups_ThisFile",
+            "Nsubgroups_Total",
+            "Nsubgroups_ThisFile",
+        ):
+            catalog["Header"].attrs[count] = 0
+
+    snapshot = load(snap_path, catalog=cat_path, units=False)
+    assert isinstance(snapshot.catalog, ArepoCatalog)
+    assert "Group" not in snapshot.data
+    np.testing.assert_array_equal(
+        snapshot.data["PartType0"]["ParticleIDs"].compute(), np.arange(100)
+    )

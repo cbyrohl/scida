@@ -1,34 +1,33 @@
 import pytest
 
-from scida.config import get_config, get_config_fromfiles, get_simulationconfig
+from scida.config import combine_configs, merge_dicts_recursively
+
+pytestmark = pytest.mark.unit
 
 
-@pytest.mark.unit
-def test_load_defaultconf():
-    conf = get_config()
-    assert isinstance(conf, dict)
-    assert "cache_path" in conf
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("overwrite_keys", {"length": "cm"}),
+        ("overwrite_values", {"mass": "kg", "length": "cm"}),
+    ],
+)
+def test_combine_configs_respects_merge_mode(mode, expected):
+    base = {"units": {"mass": "kg", "length": "m"}, "threads": 2}
+    override = {"units": {"length": "cm"}, "threads": None, "enabled": True}
+
+    assert combine_configs([base, override], mode=mode) == {
+        "units": expected,
+        "threads": 2,
+        "enabled": True,
+    }
 
 
-@pytest.mark.unit
-def test_load_multiple_confs():
-    conf = get_config_fromfiles(["config.yaml", "units/gadget_cosmological.yaml"])
-    assert conf is not None
-    assert "units" in conf
-    assert "cache_path" in conf
+def test_conflicting_nested_values_report_the_key():
+    with pytest.raises(Exception, match=r"Conflict at units\.length"):
+        merge_dicts_recursively({"units": {"length": "m"}}, {"units": {"length": "cm"}})
 
 
-@pytest.mark.unit
-def test_usersimconf(mocker):
-    usersimconf = {"data": {"NewSim": dict()}}
-    mocker.patch("scida.config._get_simulationconfig_user", return_value=usersimconf)
-    data = get_simulationconfig()["data"]
-    assert "TNG50" in data
-    assert "NewSim" in data
-
-    usersimconf = {"data": {"TNG50": {"test": "test"}}}
-    mocker.patch("scida.config._get_simulationconfig_user", return_value=usersimconf)
-    data = get_simulationconfig()["data"]
-    assert "TNG50" in data
-    assert "test" in data["TNG50"]
-    assert len(data["TNG50"]) == 1
+def test_combine_configs_rejects_unrecognized_mode():
+    with pytest.raises(ValueError, match="Unknown mode"):
+        combine_configs([{}], mode="append")

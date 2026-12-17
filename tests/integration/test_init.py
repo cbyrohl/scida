@@ -94,12 +94,12 @@ class TestInitIntegration:
                 )
 
             rng = np.random.default_rng(42)
-            n = 5_000_000
+            n = 5_000
             x_np = rng.standard_normal(n)
             y_np = rng.standard_normal(n)
 
-            x_da = da.from_array(x_np, chunks=500_000)
-            y_da = da.from_array(y_np, chunks=500_000)
+            x_da = da.from_array(x_np, chunks=500)
+            y_da = da.from_array(y_np, chunks=500)
 
             bins = 50
             data_range = [

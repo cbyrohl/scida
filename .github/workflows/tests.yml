@@ -78,21 +78,8 @@ jobs:
           restore-keys: |
             ${{ steps.pre-commit-cache.outputs.result }}-
 
-      - name: Download test data
-        uses: ./.github/actions/get-testdata-all
-        with:
-          outputfolder: $HOME/testdata
-
-      - name: Set test data folder
-        run: |
-          echo "SCIDA_TESTDATA_PATH=$HOME/testdata" >> "$GITHUB_ENV"
-
-      - name: Run Nox
-        run: |
-          export SCIDA_TESTDATA_PATH=${{ env.SCIDA_TESTDATA_PATH }}
-          echo "test data path: $SCIDA_TESTDATA_PATH"
-          echo "test data path content: $(ls $SCIDA_TESTDATA_PATH)"
-          nox --python=${{ matrix.python-version }}
+      - name: Run offline tests
+        run: nox --session tests --python=${{ matrix.python-version }}
 
       - name: Upload coverage data
         if: always() && matrix.session == 'tests' && matrix.python-version == '3.11'
