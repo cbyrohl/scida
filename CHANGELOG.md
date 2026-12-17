@@ -8,6 +8,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+### Upgrading from PyPI
+
+The 0.4.0 GitHub release did not reach PyPI. Users upgrading from 0.3.6
+should also read the 0.4.0 compatibility notes below. Python 3.11 or newer
+is required. The corrected cosmological time unit can change converted
+time, energy and pressure values.
+
+### Added
+
+- Read a TNG subhalo's progenitors with `get_sublink_tree()`. Select the
+  fields to load or follow only the main progenitor branch. (#276)
+- Add a cookbook example that animates equatorial density in GRMHD data. (#277)
+
+### Changed
+
+- Defer AREPO particle selections until a field is accessed. Direct slices and
+  halo selections can now read only the requested rows of lazy HDF5 fields
+  with scalar unit factors. (#259, #284)
+- Validate HDF5 shard counts, shapes and dtypes, and refresh incomplete
+  virtual caches when additional shards appear. (#256)
+- Reduce work for sparse halo selections and grouped integer sums.
+
+### Fixed
+
+- Match series snapshots and catalogs by snapshot ID, isolate metadata caches
+  by path and dataset class, and rebuild damaged caches. (#271)
+- Correct AREPO and TNG-Cluster particle selections, preserve grouped result
+  dtypes and vector shapes, and handle coordinate units in spatial cutouts.
+- Distinguish Dask sources with different paths or chunk layouts and support
+  DataFrames built from HDF5 fields. (#248)
+- Preserve nested paths in Zarr exports, stage overwrites and protect source
+  stores from accidental replacement.
+- Preserve fixed-length vector columns in FITS tables.
+- Restrict archive extraction and retain cached downloads if a refresh fails.
+
 ## [0.4.0] - 2026-09-21
 
 This release adds explicit control of local Dask resources and improves snapshot
