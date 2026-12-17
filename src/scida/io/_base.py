@@ -9,6 +9,7 @@ import logging
 import os
 import pathlib
 import tempfile
+from contextlib import ExitStack
 from os.path import join
 from typing import Any
 from uuid import uuid4
@@ -392,6 +393,25 @@ class ChunkedHDF5Loader(Loader):
         self.tempfile = ""
         self.location = ""
 
+    def _existing_cachefile(self, fileprefix):
+        user_cache = return_hdf5cachepath(self.path, fileprefix=fileprefix)
+        if user_cache is not None and os.path.isfile(user_cache):
+            return user_cache
+        cache_key = os.path.join(self.path, fileprefix) if fileprefix else self.path
+        return find_precached_file(hash_path(cache_key), "hdf5", self.path)
+
+    @staticmethod
+    def _validate_cachefile(hf):
+        complete = hf.attrs.get("_cachingcomplete", False)
+        if not isinstance(complete, (bool, np.bool_)) or not complete:
+            raise InvalidCacheError("Incomplete cache file '%s'." % hf.filename)
+        version = hf.attrs.get("_cache_format_version")
+        if not np.isscalar(version) or version != CACHE_FORMAT_VERSION:
+            raise InvalidCacheError(
+                "Cache format version mismatch (got %s, need %s)"
+                % (version, CACHE_FORMAT_VERSION)
+            )
+
     def load_metadata(self, fileprefix="", use_cachefile=True, **kwargs):
         """
         Take a quick glance at the metadata.
@@ -413,28 +433,21 @@ class ChunkedHDF5Loader(Loader):
         paths, cache_prefix = self._resolve_shards(
             fileprefix, kwargs.get("choose_prefix", False)
         )
-        cachefp = return_hdf5cachepath(self.path, fileprefix=cache_prefix)
-        tree: dict[str, Any] = {}
         if use_cachefile:
-            if not cachefp or not os.path.isfile(cachefp):
-                cachefp = self._shared_cache_path(cache_prefix)
-            if cachefp and os.path.isfile(cachefp):
+            cachefp = self._existing_cachefile(cache_prefix)
+            if cachefp is not None:
                 try:
                     with h5py.File(cachefp, "r") as cache:
-                        if (
-                            cache.attrs.get("_cachingcomplete", False)
-                            and cache.attrs.get("_cache_format_version")
-                            == CACHE_FORMAT_VERSION
-                            and len(_recorded_families(cache)) < 2
-                        ):
+                        self._validate_cachefile(cache)
+                        if len(_recorded_families(cache)) < 2:
+                            tree: dict[str, Any] = {}
                             walk_group(cache, tree, get_attrs=True)
                             return tree["attrs"]
-                except OSError as exc:
-                    log.warning("Ignoring unreadable HDF5 cache %s: %s", cachefp, exc)
+                except (InvalidCacheError, OSError) as exc:
+                    log.warning("Ignoring cache %s for metadata: %s", cachefp, exc)
         if not paths:
             raise ValueError("No files for prefix '%s' found." % fileprefix)
-        walk_hdf5file(paths[0], tree)
-        return tree["attrs"]
+        return walk_hdf5file(paths[0], {})["attrs"]
 
     def load(
         self,
@@ -473,60 +486,39 @@ class ChunkedHDF5Loader(Loader):
 
         """
         selected_files, cache_prefix = self._resolve_shards(fileprefix, choose_prefix)
-        cachefp = return_hdf5cachepath(self.path, fileprefix=cache_prefix)
-        if not overwrite_cache and (not cachefp or not os.path.isfile(cachefp)):
-            shared = self._shared_cache_path(cache_prefix)
-            if shared:
-                cachefp = shared
-        create = overwrite_cache or not cachefp or not os.path.isfile(cachefp)
+        nonvirtual_datasets = kwargs.pop("nonvirtual_datasets", None)
+        verbose = kwargs.pop("print_cachefile_creation", None)
+        if not overwrite_cache:
+            cachefp = self._existing_cachefile(cache_prefix)
+            if cachefp is not None:
+                try:
+                    return self.load_cachefile(
+                        cachefp,
+                        token=token,
+                        chunksize=chunksize,
+                        watch_source_directory=self.path,
+                        **kwargs,
+                    )
+                except _StaleVirtualCacheError as exc:
+                    log.info("New HDF5 shards found, rebuilding the virtual cache.")
+                    selected_files = exc.files
+                    virtualcache = True
+                    if nonvirtual_datasets is None:
+                        nonvirtual_datasets = exc.nonvirtual_datasets
+                except InvalidCacheError as exc:
+                    log.warning("Ignoring invalid cache %s: %s", cachefp, exc)
 
-        nonvirtual_datasets: list[str] | None = kwargs.pop("nonvirtual_datasets", None)
-
-        if create:
-            print_cachefile_creation = kwargs.get("print_cachefile_creation", True)
-            self.create_cachefile(
-                fileprefix=cache_prefix,
-                files=selected_files,
-                virtualcache=virtualcache,
-                nonvirtual_datasets=nonvirtual_datasets,
-                verbose=print_cachefile_creation,
-                choose_prefix=choose_prefix,
-            )
-
-        try:
-            data, metadata = self.load_cachefile(
-                self.location if create else cachefp,
-                token=token,
-                chunksize=chunksize,
-                watch_source_directory=None if create else self.path,
-                **kwargs,
-            )
-        except InvalidCacheError as exc:
-            # if we get an error, we try to create a new cache file (once)
-            files = selected_files
-            if isinstance(exc, _StaleVirtualCacheError):
-                log.info("New HDF5 shards found, rebuilding the virtual cache.")
-                files = exc.files
-                virtualcache = True
-                if nonvirtual_datasets is None:
-                    nonvirtual_datasets = exc.nonvirtual_datasets
-            else:
-                log.info("Invalid cache file, attempting to create new one.")
-            self.create_cachefile(
-                fileprefix=cache_prefix,
-                virtualcache=virtualcache,
-                choose_prefix=choose_prefix,
-                nonvirtual_datasets=nonvirtual_datasets,
-                files=files,
-            )
-            data, metadata = self.load_cachefile(
-                self.location, token=token, chunksize=chunksize, **kwargs
-            )
-        return data, metadata
-
-    def _shared_cache_path(self, cache_prefix):
-        path = os.path.join(self.path, cache_prefix) if cache_prefix else self.path
-        return find_precached_file(hash_path(path), "hdf5", self.path)
+        self.create_cachefile(
+            fileprefix=cache_prefix,
+            files=selected_files,
+            virtualcache=virtualcache,
+            nonvirtual_datasets=nonvirtual_datasets,
+            verbose=verbose,
+            choose_prefix=choose_prefix,
+        )
+        return self.load_cachefile(
+            self.location, token=token, chunksize=chunksize, **kwargs
+        )
 
     def _resolve_shards(self, fileprefix, choose_prefix):
         filenames = self._directory_files.get(os.path.abspath(self.path))
@@ -671,46 +663,27 @@ class ChunkedHDF5Loader(Loader):
         tuple
             Tuple of data and metadata.
         """
-        try:
-            self.file = h5py.File(location, "r")
-        except (
-            OSError
-        ) as e:  # file potentially corrupted, raise InvalidCacheError and potentially recover
-            raise InvalidCacheError(
-                """Cache file '%s' might be invalid. An OSError '%s' was raised.
-                Delete file and try again."""
-                % (location, str(e))
-            )
-        hf = self.file
-        cache_valid = False
-        if "_cachingcomplete" in hf.attrs:
-            cache_valid = hf.attrs["_cachingcomplete"]
-        if not cache_valid:
-            self.file.close()
-            raise InvalidCacheError(
-                "Cache file '%s' is not valid. Delete file and try again." % location
-            )
-        cache_version = hf.attrs.get("_cache_format_version", None)
-        if cache_version != CACHE_FORMAT_VERSION:
-            self.file.close()
-            raise InvalidCacheError(
-                "Cache format version mismatch (got %s, need %s)"
-                % (cache_version, CACHE_FORMAT_VERSION)
-            )
-
-        try:
-            datadict = load_datadict_old(
+        with ExitStack() as stack:
+            try:
+                hf = stack.enter_context(h5py.File(location, "r"))
+                self._validate_cachefile(hf)
+            except OSError as exc:
+                raise InvalidCacheError(
+                    f"Cannot read cache file '{location}'."
+                ) from exc
+            # Missing virtual sources must still propagate as FileNotFoundError.
+            result = load_datadict_old(
                 location,
-                self.file,
+                hf,
                 token=token,
                 chunksize=chunksize,
                 directory_files=self._directory_files,
                 **kwargs,
             )
-        except Exception:
-            self.file.close()
-            raise
-        return datadict
+            # Lazy field recipes retain this handle after the loader returns.
+            self.file = hf
+            stack.pop_all()
+            return result
 
 
 def load_datadict_old(

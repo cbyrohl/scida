@@ -526,7 +526,7 @@ class DatasetSeries(object):
                 self._metadata = self._indexed_metadata(payload)
             except FileNotFoundError:
                 pass
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 log.warning("Ignoring invalid series cache %s: %s", fp, exc)
         return self._metadata
 
