@@ -192,6 +192,9 @@ def create_mergedhdf5file(
     Its trailing dimensions and numeric dtype must match across all files that
     contain rows of it. Empty (zero-row) shards are not checked.
 
+    Each field's attribute in `/_chunks` lists the file index and row count
+    for each file containing that field, including zero-row entries.
+
     Parameters
     ----------
     fn: str
@@ -275,17 +278,12 @@ def create_mergedhdf5file(
     for field in sorted(shapes):
         chunks[field] = [[k, shapes[field][k][0]] for k in shapes[field]]
         fields_by_group[posixpath.dirname(field)].append(field)
-    groupchunks = {}
 
-    # assert that all datasets in a given group have the same chunks.
-    for groupfields in fields_by_group.values():
-        arr0 = chunks[groupfields[0]]
-        for field in groupfields[1:]:
-            arr = np.array(chunks[field])
-            if groupwise_shape and not np.array_equal(arr0, arr):
+    if groupwise_shape:
+        for groupfields in fields_by_group.values():
+            reference = chunks[groupfields[0]]
+            if any(chunks[field] != reference for field in groupfields[1:]):
                 raise ValueError("Requiring same shape (see 'groupwise_shape' flag)")
-            # then save the chunking information for this group
-            groupchunks[field] = arr0
 
     # just in case somebody forgot trailing slashes
     nonvirtual_datasets_stripped = [v.strip("/") for v in nonvirtual_datasets]
@@ -330,8 +328,8 @@ def create_mergedhdf5file(
 
         # save information regarding chunks
         grp = hf.create_group("_chunks")
-        for k, v in groupchunks.items():
-            grp.attrs[k] = v
+        for field, field_chunks in chunks.items():
+            grp.attrs[field] = field_chunks
         hf.create_dataset(
             VIRTUAL_SOURCES_PATH,
             data=[os.fsencode(files[i]) for i in sorted(virtual_source_indices)],
