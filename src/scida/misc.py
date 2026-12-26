@@ -229,7 +229,11 @@ def rectangular_cutout_mask(
         if boxsize is None:
             raise ValueError("Need to specify for boxsize for PBC.")
         boxsize = as_coordinate_values(boxsize)
-        dists = be.where(dists > 0.5 * boxsize, be.fabs(boxsize - dists), dists)
+        # Reduce arbitrary offsets to one period before taking the nearest image.
+        # Leave axes with a missing or zero box length unwrapped.
+        period = np.where(boxsize > 0, boxsize, np.inf)
+        dists = dists % period
+        dists = be.minimum(dists, period - dists)
 
     kwargs = {}
     if backend == "dask":
