@@ -390,9 +390,10 @@ class DatasetSeries(object):
         reltol:
             relative tolerance for metadata comparison
         kwargs:
-            Metadata properties to compare for selection. Nonnumeric properties
-            require exact matches. If only exact matches are requested, they
-            must identify a single dataset.
+            Metadata properties to compare for selection. A NaN in a requested
+            numeric property excludes that dataset. Nonnumeric properties require
+            exact matches. If only exact matches are requested, they must identify
+            a single dataset.
 
         Returns
         -------
@@ -441,6 +442,9 @@ class DatasetSeries(object):
                     is_candidate = False
                     continue
                 if isinstance(v, (int, float, np.integer, np.floating)):
+                    if isinstance(dm[k], (float, np.floating)) and np.isnan(dm[k]):
+                        is_candidate = False
+                        break
                     candidates_props[k].append(dm[k])
                     props_compare.add(k)
                 elif v != dm[k]:

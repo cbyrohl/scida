@@ -33,6 +33,24 @@ def test_select_nearest_member_with_matching_metadata(series):
     assert series.get_dataset(region="A", redshift=2.25, reltol=0.8) is series[0]
 
 
+def test_select_skips_nan_only_in_requested_metadata(series):
+    series.metadata[0]["redshift"] = float("nan")
+
+    assert series.get_dataset(redshift=2.0) is series[1]
+    assert series.get_dataset(time=0.2) is series[0]
+    with pytest.raises(ValueError, match="tolerance"):
+        series.get_dataset(redshift=2.5)
+
+
+def test_nan_excludes_member_before_comparing_other_properties(series):
+    series.metadata[0].update(time=1 / 3, redshift=float("nan"))
+    series.metadata[2]["redshift"] = float("nan")
+
+    assert series.get_dataset(time=1 / 3, redshift=2.0) is series[1]
+    with pytest.raises(ValueError, match="No candidate"):
+        series.get_dataset(region="A", redshift=2.0)
+
+
 @pytest.mark.parametrize(
     "selector, message",
     [
