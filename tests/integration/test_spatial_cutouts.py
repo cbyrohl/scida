@@ -11,9 +11,9 @@ from tests.helpers import DummyTNGFile
 @pytest.mark.integration
 @pytest.mark.parametrize("backend", ["numpy", "dask"])
 @pytest.mark.parametrize("withunits", [False, True])
-def test_rectangular_cutout_across_periodic_boundary(backend, withunits):
+@pytest.mark.parametrize("center", [[1, 5, 5], [21, -15, 35]])
+def test_rectangular_cutout_across_periodic_boundary(backend, withunits, center):
     coordinates = np.array([[2, 5, 5], [9.5, 5, 5], [5, 5, 5], [1, 7, 5]])
-    center = [1, 5, 5]
     width = [4, 4, 4]
     boxsize = 10
     if backend == "dask":
@@ -21,7 +21,7 @@ def test_rectangular_cutout_across_periodic_boundary(backend, withunits):
     if withunits:
         ureg = pint.UnitRegistry()
         coordinates = ureg.Quantity(coordinates, "kpc")
-        center = ureg.Quantity([1000, 5000, 5000], "pc")
+        center = ureg.Quantity(np.multiply(center, 1000), "pc")
         width = ureg.Quantity([4000, 4000, 4000], "pc")
         boxsize = ureg.Quantity(10, "kpc")
 
