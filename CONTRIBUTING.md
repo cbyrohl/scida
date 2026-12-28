@@ -15,6 +15,16 @@ merge.
 AI-assisted contributions are welcome. The person submitting a pull request is
 responsible for the full change, including its tests and documentation.
 
+Please avoid using AI tools to scan the codebase for potential improvements
+and submitting speculative fixes without establishing their practical relevance.
+If you have not encountered the problem yourself and it has not been reported
+by a user, please discuss it with the maintainers before submitting an
+AI-generated implementation.
+
+Reviewing contributions requires significant maintainer time and often
+domain-specific expertise. We may close low-effort or speculative contributions
+without detailed technical review.
+
 - **Disclose material assistance under `AI involvement`.** Name the tool and
   describe its role in the investigation, design, code, tests, or documentation.
   Say what a person reviewed or verified. Mark human verification as pending
