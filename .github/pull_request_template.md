@@ -1,6 +1,8 @@
 ## Why
 
-<!-- Describe the user-visible problem or benefit. Link a related issue when helpful. -->
+<!-- Describe the user-visible problem or benefit. How did you encounter
+the problem, and what practical workflow is affected? Link a related
+issue when helpful. -->
 
 ## What changed
 
