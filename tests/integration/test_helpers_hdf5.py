@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from scida.helpers_hdf5 import create_mergedhdf5file
+from scida.io import load_metadata
 
 pytestmark = pytest.mark.integration
 
@@ -63,6 +64,13 @@ def test_create_mergedhdf5file_handles_datasets_missing_from_some_files(
             h5f["PartType1/ParticleIDs"][:],
             np.array([101, 102, 103], dtype=np.uint64),
         )
+
+    chunks = load_metadata(merged)["/_chunks"]
+    np.testing.assert_array_equal(chunks["/PartType0/Masses"], [[0, 2]])
+    np.testing.assert_array_equal(
+        chunks["/PartType0/Coordinates"], [[0, 2], [1, 0], [2, 1]]
+    )
+    np.testing.assert_array_equal(chunks["/PartType1/ParticleIDs"], [[2, 3]])
 
 
 @pytest.mark.parametrize("virtual", [True, False])
